@@ -1,0 +1,57 @@
+/*
+ * @name Chameleon
+ * @author Mystify
+ * @layout spotify
+ * @about Every panel takes on the color of the cover.
+ */
+
+:root {
+  --bg-top: #101418;
+  --bg-bottom: #101418;
+  --panel: #1a2128;
+  --raised: #27313b;
+  --hover: #34414e;
+  --popup: #27313b;
+  --text: #f1f5f9;
+  --muted: #b4c0cc;
+  --accent: #8fc7ff;
+
+  --panel-radius: 20px;
+  --card-radius: 14px;
+  --cover-radius: 24px;
+  --gap: 12px;
+  --player-frame: on;
+  --player-album: on;
+  --page-tint: 0%;
+}
+
+<script>
+const { theme, settings } = Mystify;
+
+settings.define([
+    { id: "strength", type: "number", label: "Strength of the color", min: 10, max: 80, step: 5, default: 45 },
+]);
+
+function paint() {
+    const cover = Mystify.Player.data?.item?.color;
+    if (!cover) return theme.reset();
+    const most = settings.get("strength") / 100;
+    const raised = theme.shade(cover, 0.2, most);
+    const hover = theme.shade(cover, 0.26, most);
+    theme.set({
+        bgTop: theme.shade(cover, 0.07, most),
+        bgBottom: theme.shade(cover, 0.07, most),
+        panel: theme.shade(cover, 0.13, most),
+        raised,
+        hover,
+        popup: raised,
+        text: theme.readable(theme.shade(cover, 0.96), hover, 7),
+        muted: theme.readable(theme.shade(cover, 0.76, 0.3), hover),
+        accent: theme.readable(theme.shade(cover, 0.7), hover),
+    });
+}
+
+Mystify.Player.addEventListener("colorchange", paint);
+settings.onChange(paint);
+paint();
+</script>

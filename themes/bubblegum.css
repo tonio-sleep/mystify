@@ -1,0 +1,30 @@
+/*
+ * @name Bubblegum
+ * @author Mystify
+ * @layout glass
+ * @about Pink, round and roomy.
+ */
+
+:root {
+  --bg-top: #8c3a72;
+  --bg-bottom: #2a1140;
+  --bg-glow: #ff9ad15c;
+  --panel: #35183f;
+  --raised: #4a2355;
+  --hover: #61306d;
+  --popup: #4a2355;
+  --text: #fff4fb;
+  --muted: #e6bfdc;
+  --accent: #ff9ad1;
+
+  --panel-radius: 40px;
+  --card-radius: 26px;
+  --button-radius: 20px;
+  --cover-radius: 28px;
+  --gap: 20px;
+  --row-height: 56px;
+  --cover-size: 188px;
+  --blur: 32px;
+
+  --title-case: lower;
+}

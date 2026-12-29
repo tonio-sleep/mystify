@@ -1,0 +1,16 @@
+Mystify for Linux. It runs where it is: ./Mystify
+
+To give it a name and a picture in the launcher, the bar and the tray:
+
+  install -Dm755 Mystify ~/.local/bin/Mystify
+  install -Dm644 mystify.desktop ~/.local/share/applications/mystify.desktop
+  install -Dm644 mystify.png ~/.local/share/icons/hicolor/256x256/apps/mystify.png
+
+mystify.desktop starts Mystify from your PATH. If ~/.local/bin is not on it,
+point the launcher at the program where it is instead of the second line:
+
+  sed "s|^Exec=.*|Exec=$PWD/Mystify|" mystify.desktop > ~/.local/share/applications/mystify.desktop
+
+To remove it again:
+
+  rm ~/.local/bin/Mystify ~/.local/share/applications/mystify.desktop ~/.local/share/icons/hicolor/256x256/apps/mystify.png

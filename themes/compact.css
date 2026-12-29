@@ -1,0 +1,29 @@
+/*
+ * @name Compact
+ * @author Mystify
+ * @layout spotify
+ * @about Small rows and covers for big libraries.
+ */
+
+:root {
+  --bg-top: #0b0d10;
+  --bg-bottom: #0b0d10;
+  --panel: #13161b;
+  --raised: #1c2027;
+  --hover: #282e37;
+  --popup: #1c2027;
+  --text: #eef1f5;
+  --muted: #9fa8b5;
+  --accent: #8ab4ff;
+
+  --panel-radius: 4px;
+  --card-radius: 4px;
+  --button-radius: 6px;
+  --cover-radius: 3px;
+  --gap: 4px;
+  --row-height: 38px;
+  --cover-size: 120px;
+
+  --lists: stripes;
+  --page-tint: 0%;
+}

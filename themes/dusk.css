@@ -1,0 +1,28 @@
+/*
+ * @name Dusk
+ * @author Mystify
+ * @layout glass
+ * @about A warm evening sky.
+ */
+
+:root {
+  --bg-top: #6b3550;
+  --bg-bottom: #140f26;
+  --bg-glow: #ffa25c52;
+  --panel: #241a33;
+  --raised: #352645;
+  --hover: #483457;
+  --popup: #352645;
+  --text: #fff3ea;
+  --muted: #dcbfc4;
+  --accent: #ffb27a;
+
+  --panel-radius: 18px;
+  --card-radius: 12px;
+  --button-radius: 12px;
+  --cover-radius: 8px;
+  --gap: 10px;
+  --row-height: 48px;
+  --cover-size: 168px;
+  --blur: 24px;
+}

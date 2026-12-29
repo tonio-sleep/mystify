@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mystify
+GenericName=Music Player
+Comment=Listen to Spotify
+Exec=Mystify
+Icon=mystify
+Terminal=false
+Categories=AudioVideo;Audio;Music;Player;
+Keywords=spotify;music;player;
+StartupWMClass=mystify

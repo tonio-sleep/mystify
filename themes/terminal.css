@@ -1,0 +1,35 @@
+/*
+ * @name Terminal
+ * @author Mystify
+ * @layout spotify
+ * @about Green on black, with square corners and one letter width.
+ */
+
+:root {
+  --bg-top: #000000;
+  --bg-bottom: #000000;
+  --panel: #050805;
+  --panel-border: #1f5c2e;
+  --raised: #0d160e;
+  --hover: #16281a;
+  --popup: #0d160e;
+  --text: #c8ffd2;
+  --muted: #7fbf8c;
+  --accent: #39ff6a;
+
+  --panel-radius: 0px;
+  --card-radius: 0px;
+  --button-radius: 0px;
+  --cover-radius: 0px;
+  --gap: 8px;
+  --row-height: 38px;
+  --cover-size: 140px;
+  --font: "Consolas";
+
+  --player: top;
+  --player-frame: on;
+  --panel-titles: on;
+  --lists: lines;
+  --title-case: lower;
+  --page-tint: 0%;
+}

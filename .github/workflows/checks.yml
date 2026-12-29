@@ -1,0 +1,61 @@
+# Builds and tests every pull request on Windows and Linux. It publishes nothing.
+name: Checks
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # A problem on one system says nothing about the other.
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: Linux
+            os: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libasound2-dev libssl-dev
+          # Vulkan on the CPU (lavapipe), so shaders and pipelines can be tried without a GPU.
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked --no-fail-fast -p rust-glass -p mystify -p mystify-player -p mystify-audio -p mystify-core -p mystify-proto
+      # WGSL is only compiled when the program starts, so draw once on a software adapter: WARP
+      # on Windows, lavapipe on Linux.
+      - name: Draw on a software adapter
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p rust-glass -p mystify -p mystify-player -p mystify-audio -p mystify-core -p mystify-proto --tests see_through_glass -- --ignored --nocapture
+      - name: Build
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --release -p mystify
+      - name: Pack for trying it out
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          mkdir pack
+          cp target/release/Mystify packaging/linux/mystify.desktop packaging/linux/INSTALL.txt pack/
+          cp assets/logo-256.png pack/mystify.png
+          tar -czf mystify-linux.tar.gz -C pack Mystify mystify.desktop mystify.png INSTALL.txt
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        with:
+          name: mystify-linux
+          path: mystify-linux.tar.gz
+          if-no-files-found: error

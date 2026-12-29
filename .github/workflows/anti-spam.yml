@@ -1,0 +1,215 @@
+# Automatically removes suspected malware-bot comments, issues, and PRs
+# (e.g. PowerShell download-and-execute one-liners and password-protected
+# archive lures) posted by non-collaborators.
+name: Anti-Spam Moderation
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  moderate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for malware-bot patterns
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+            const TRUSTED_USERS = new Set([
+              'angelydapeely56',
+              'livasky',
+              'dependabot[bot]',
+              'github-actions[bot]',
+            ]);
+            const NOTICE_MARKER = '<!-- mystify-antispam-notice -->';
+
+            const eventName = context.eventName;
+            let author = '';
+            let association = '';
+            let text = '';
+
+            if (eventName === 'issue_comment') {
+              const comment = context.payload.comment;
+              if (!comment) return;
+              author = (comment.user?.login || '').toLowerCase();
+              association = comment.author_association || '';
+              text = comment.body || '';
+            } else if (eventName === 'issues') {
+              const issue = context.payload.issue;
+              if (!issue) return;
+              author = (issue.user?.login || '').toLowerCase();
+              association = issue.author_association || '';
+              text = `${issue.title || ''}\n${issue.body || ''}`;
+            } else {
+              return;
+            }
+
+            if (TRUSTED_ASSOCIATIONS.has(association) || TRUSTED_USERS.has(author)) {
+              core.info(`Skipping trusted author @${author} (${association}).`);
+              return;
+            }
+
+            // Strip invisible zero-width characters and PowerShell intra-word backtick obfuscation
+            // (e.g. i`ex, i`rm, I`nvoke-E`xpression) used to evade filters.
+            const cleaned = text
+              .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+              .replace(/\r\n/g, '\n');
+            const deobfuscated = cleaned.replace(/(?<=[A-Za-z0-9_-])`(?=[A-Za-z0-9_-])/g, '');
+
+            // Allowlist well-known legitimate installer URLs for curl|sh.
+            const SAFE_PIPE_URLS = [
+              /https:\/\/sh\.rustup\.rs\b/i,
+              /https:\/\/raw\.githubusercontent\.com\/Homebrew\/install\//i,
+            ];
+
+            const RULES = [
+              {
+                name: 'powershell-download-pipe-exec',
+                regex: /\b(irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring|downloadfile)\b[^|\n]{0,260}\|\s*(iex|invoke-expression)\b/i,
+              },
+              {
+                name: 'powershell-exec-download',
+                regex: /\b(iex|invoke-expression)\b[\s(]{1,20}[^\n]{0,260}\b(irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring|net\.webclient|https?:\/\/)/i,
+              },
+              {
+                name: 'powershell-multiline-download-exec',
+                test: (input) => {
+                  const hasFetcher = /\b(irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring|downloadfile|net\.webclient)\b/i.test(input);
+                  const hasExecutor = /\b(iex|invoke-expression)\b|\[scriptblock\]::create\b/i.test(input);
+                  return hasFetcher && hasExecutor;
+                },
+              },
+              {
+                name: 'powershell-format-obfuscated-fetch',
+                regex: /\b(irm|iwr|invoke-restmethod|invoke-webrequest)\b[^\n]{0,160}\{0\}[^\n]{0,160}-f\b/i,
+              },
+              {
+                name: 'powershell-call-operator-fetch',
+                regex: /(?:^|[\s;|&])(&|\.)\s*\(\s*(irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring)\b/im,
+              },
+              {
+                name: 'powershell-encoded-or-hidden',
+                regex: /\b(powershell|pwsh)(\.exe)?\b[^\n]{0,200}(-(e|ec|enc|enco|encod|encodedcommand)\s+[A-Za-z0-9+/=]{16,}|-(w|win|windowstyle)\s+(hidden|h)\b)/i,
+              },
+              {
+                name: 'powershell-bypass-remote',
+                regex: /\b(powershell|pwsh)(\.exe)?\b[^\n]{0,180}-(ep|executionpolicy)\s+bypass\b[^\n]{0,180}(https?:\/\/|\b(iex|irm|iwr|downloadstring)\b)/i,
+              },
+              {
+                name: 'powershell-base64-exec',
+                regex: /frombase64string\s*\([^)]*\)[^\n]{0,180}(\b(iex|invoke-expression)\b|\[scriptblock\]::create\b)/i,
+              },
+              {
+                name: 'lolbin-mshta-remote',
+                regex: /\bmshta(\.exe)?\s+["']?https?:\/\//i,
+              },
+              {
+                name: 'lolbin-certutil-download',
+                regex: /\bcertutil(\.exe)?\b[^\n]{0,120}(-urlcache|-split)[^\n]{0,120}https?:\/\//i,
+              },
+              {
+                name: 'lolbin-cmd-remote-dropper',
+                regex: /\b(cmd(\.exe)?\s+\/c|bitsadmin\b[^\n]{0,80}\/transfer)\b[^\n]{0,180}(\b(powershell|pwsh|mshta)\b|https?:\/\/\S+\.(exe|bat|cmd|ps1|vbs|msi|hta)\b)/i,
+              },
+              {
+                name: 'shell-curl-wget-pipe-exec',
+                test: (input) => {
+                  const matches = input.matchAll(/\b(curl|wget)\b[^\n|]{0,260}https?:\/\/[^\n|]{0,260}\|\s*(sudo\s+)?(sh|bash|zsh)\b/gi);
+                  for (const m of matches) {
+                    const snippet = m[0];
+                    if (!SAFE_PIPE_URLS.some((safe) => safe.test(snippet))) {
+                      return true;
+                    }
+                  }
+                  return false;
+                },
+              },
+              {
+                name: 'password-protected-archive-lure',
+                test: (input) => {
+                  const hasSuspiciousHost = /https?:\/\/([^\s/]+\.)?(mediafire\.com|mega\.nz|gofile\.io|pixeldrain\.com|anonfiles\.|catbox\.moe|sendspace\.com|bit\.ly|tinyurl\.com|cutt\.ly|is\.gd|rebrand\.ly|t\.me)\//i.test(input);
+                  const hasArchivePassword = /\b(pass(word)?|pw|zip\s*pass|archive\s*pass)\s*[:=\-]\s*`?[A-Za-z0-9!@#$%^&*_.-]{3,32}`?/i.test(input);
+                  return hasSuspiciousHost && hasArchivePassword;
+                },
+              },
+            ];
+
+            let matchedRule = null;
+            for (const rule of RULES) {
+              const hit = rule.test
+                ? (rule.test(cleaned) || rule.test(deobfuscated))
+                : (rule.regex.test(cleaned) || rule.regex.test(deobfuscated));
+              if (hit) {
+                matchedRule = rule.name;
+                break;
+              }
+            }
+
+            if (!matchedRule) {
+              core.info(`No malware-bot patterns detected in ${eventName} by @${author}.`);
+              return;
+            }
+
+            core.warning(`Matched rule "${matchedRule}" on ${eventName} by @${author}. Taking moderation action.`);
+
+            const { owner, repo } = context.repo;
+
+            if (eventName === 'issue_comment') {
+              const issueNumber = context.payload.issue.number;
+              await github.rest.issues.deleteComment({
+                owner,
+                repo,
+                comment_id: context.payload.comment.id,
+              });
+              core.info(`Deleted comment ${context.payload.comment.id}.`);
+
+              // Post an immediate warning notice (deduped if it's already the latest comment)
+              // so the issue author gets a follow-up email warning them not to run commands
+              // from the deleted bot comment's notification email.
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: issueNumber,
+                per_page: 100,
+              });
+              const latestBody = comments[comments.length - 1]?.body || '';
+              if (!latestBody.includes(NOTICE_MARKER)) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  body: [
+                    NOTICE_MARKER,
+                    '> [!CAUTION]',
+                    '> **Malware-bot comment removed:** A reply containing a suspected malicious command was automatically deleted from this thread.',
+                    '>',
+                    '> If you received an email notification with a PowerShell command or external download link, **do not run it** — it was posted by an automated spam bot, **not** the Mystify developers. Mystify never asks users to run PowerShell scripts or one-line fixes. Only trust replies and releases from [@Angelydapeely56](https://github.com/Angelydapeely56) and [@Livasky](https://github.com/Livasky).',
+                  ].join('\n'),
+                });
+                core.info(`Posted anti-spam warning notice on #${issueNumber}.`);
+              }
+            } else if (eventName === 'issues') {
+              const issueNumber = context.payload.issue.number;
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                title: '[Removed: suspected spam / malware]',
+                body: 'This issue was automatically closed and its contents were removed by the repository anti-spam filter. Mystify does not use PowerShell installers or one-line setup scripts. If this was a false positive, please open a new issue without shell download/execution commands.',
+                state: 'closed',
+                state_reason: 'not_planned',
+              });
+              await github.rest.issues.lock({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                lock_reason: 'spam',
+              });
+              core.info(`Redacted, closed, and locked issue #${issueNumber}.`);
+            }

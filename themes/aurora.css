@@ -1,0 +1,28 @@
+/*
+ * @name Aurora
+ * @author Mystify
+ * @layout glass
+ * @about Northern lights behind clear glass.
+ */
+
+:root {
+  --bg-top: #0f3d4a;
+  --bg-bottom: #070d1f;
+  --bg-glow: #3ef0b05c;
+  --panel: #0d1f2b;
+  --raised: #15303f;
+  --hover: #1f4354;
+  --popup: #15303f;
+  --text: #effffb;
+  --muted: #a9cfce;
+  --accent: #5cf2c0;
+
+  --panel-radius: 30px;
+  --card-radius: 18px;
+  --button-radius: 20px;
+  --cover-radius: 16px;
+  --gap: 14px;
+  --row-height: 52px;
+  --cover-size: 176px;
+  --blur: 40px;
+}

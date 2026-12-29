@@ -1,0 +1,33 @@
+/*
+ * @name Arcade
+ * @author Mystify
+ * @layout spotify
+ * @about Neon frames on a dark cabinet.
+ */
+
+:root {
+  --bg-top: #08030f;
+  --bg-bottom: #08030f;
+  --panel: #12081f;
+  --panel-border: #ff3fa4;
+  --raised: #1f1033;
+  --hover: #2f1a4b;
+  --popup: #1f1033;
+  --text: #f7efff;
+  --muted: #bda8dc;
+  --accent: #35e6ff;
+  --play-bg: #ff5db4;
+  --play-color: #08030f;
+
+  --panel-radius: 6px;
+  --card-radius: 4px;
+  --button-radius: 6px;
+  --cover-radius: 4px;
+  --gap: 8px;
+  --row-height: 46px;
+  --cover-size: 160px;
+
+  --player-frame: on;
+  --title-case: upper;
+  --page-tint: 35%;
+}

@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest an improvement or new feature for Mystify
+title: "Suggestion: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!CAUTION]
+        > **Security warning:** Automated malware bots on GitHub sometimes reply to issues pretending to be developers and telling you to run a PowerShell command or download a "fix". **Mystify never uses PowerShell fixes or scripts.** Never run PowerShell commands from strangers — only trust replies and releases from [@Angelydapeely56](https://github.com/Angelydapeely56) and [@Livasky](https://github.com/Livasky).
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: What would you like to see in Mystify?
+      description: Describe the feature or QoL improvement and how you'd use it.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context / mockups (optional)
+      description: Add screenshots, examples, or extra notes if helpful.
+    validations:
+      required: false

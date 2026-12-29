@@ -1,0 +1,28 @@
+/*
+ * @name Sakura
+ * @author Mystify
+ * @layout glass
+ * @about Soft cherry blossom rose glowing over midnight plum glass.
+ */
+
+:root {
+  --bg-top: #2d1629;
+  --bg-bottom: #120a14;
+  --bg-glow: #ff8cb84a;
+  --panel: #190f1c;
+  --raised: #26182b;
+  --hover: #36223d;
+  --popup: #26182b;
+  --text: #fff5f8;
+  --muted: #d4b5c4;
+  --accent: #ff8cb8;
+
+  --panel-radius: 30px;
+  --card-radius: 18px;
+  --button-radius: 20px;
+  --cover-radius: 16px;
+  --gap: 14px;
+  --row-height: 52px;
+  --cover-size: 176px;
+  --blur: 40px;
+}

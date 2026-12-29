@@ -1,0 +1,28 @@
+/*
+ * @name Matcha
+ * @author Mystify
+ * @layout glass
+ * @about Calm Japanese matcha green and soft ivory on forest glass.
+ */
+
+:root {
+  --bg-top: #1b2f24;
+  --bg-bottom: #0d1712;
+  --bg-glow: #8ee07a44;
+  --panel: #121e17;
+  --raised: #1c2d23;
+  --hover: #273d30;
+  --popup: #1c2d23;
+  --text: #f3f8f0;
+  --muted: #b4c9b8;
+  --accent: #8ee07a;
+
+  --panel-radius: 28px;
+  --card-radius: 18px;
+  --button-radius: 20px;
+  --cover-radius: 16px;
+  --gap: 14px;
+  --row-height: 52px;
+  --cover-size: 176px;
+  --blur: 38px;
+}

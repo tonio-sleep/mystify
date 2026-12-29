@@ -1,0 +1,45 @@
+/*
+ * @name Spectrum
+ * @author Mystify
+ * @layout spotify
+ * @about Black panels in a light that runs through the rainbow once per song.
+ */
+
+:root {
+  --bg-top: #000000;
+  --bg-bottom: #000000;
+  --panel: #08080a;
+  --panel-border: #3a3a44;
+  --raised: #16161a;
+  --hover: #24242a;
+  --popup: #16161a;
+  --text: #ffffff;
+  --muted: #b0b0ba;
+  --accent: #ff7a7a;
+
+  --panel-radius: 14px;
+  --button-radius: 10px;
+  --gap: 10px;
+  --library: right;
+  --player-frame: on;
+  --title-case: upper;
+  --page-tint: 0%;
+}
+
+<script>
+const { theme, settings, Player } = Mystify;
+
+settings.define([
+    { id: "rounds", type: "number", label: "Rounds through the rainbow per song", min: 1, max: 10, step: 1, default: 1 },
+]);
+
+function paint() {
+    const hue = Player.getProgressPercent() * 360 * settings.get("rounds");
+    const accent = theme.readable(theme.hsl(hue, 0.95, 0.66), "#24242a");
+    theme.set({ accent, panelBorder: accent });
+}
+
+setInterval(paint, 2000);
+settings.onChange(paint);
+paint();
+</script>

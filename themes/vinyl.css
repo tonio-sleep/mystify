@@ -1,0 +1,30 @@
+/*
+ * @name Vinyl
+ * @author Mystify
+ * @layout spotify
+ * @about Wood, paper sleeves and big covers.
+ */
+
+:root {
+  --bg-top: #1a100b;
+  --bg-bottom: #1a100b;
+  --panel: #271a13;
+  --raised: #36261c;
+  --hover: #483427;
+  --popup: #36261c;
+  --text: #fbeedd;
+  --muted: #cfb59c;
+  --accent: #f0a350;
+
+  --panel-radius: 16px;
+  --card-radius: 14px;
+  --button-radius: 18px;
+  --cover-radius: 40px;
+  --gap: 12px;
+  --row-height: 56px;
+  --cover-size: 210px;
+  --title-font: "Georgia";
+
+  --player-cover: record;
+  --page-tint: 45%;
+}

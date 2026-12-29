@@ -1,0 +1,63 @@
+/*
+ * @name Daylight
+ * @author Mystify
+ * @layout glass
+ * @about A sky that follows the clock, from sunrise to night.
+ */
+
+:root {
+  --bg-top: #1b2f5c;
+  --bg-bottom: #4a3560;
+  --panel: #232d4d;
+  --raised: #303b5e;
+  --hover: #3d496f;
+  --text: #f6f4ff;
+  --muted: #c3c8e0;
+  --accent: #ffc27a;
+
+  --panel-radius: 24px;
+  --cover-radius: 14px;
+}
+
+<script>
+const { theme, settings } = Mystify;
+// Hour, top and bottom of the sky, and the color of the buttons.
+const sky = [
+    [0, "#070b1f", "#141a3a", "#a9b8ff"],
+    [5, "#101638", "#3a2a55", "#c9b4ff"],
+    [7, "#27406f", "#a5566a", "#ffb48a"],
+    [10, "#1c4f86", "#2f6f96", "#ffd97a"],
+    [15, "#1a4a80", "#33698a", "#ffd08a"],
+    [18, "#33305f", "#a04f4c", "#ffb07a"],
+    [20, "#1a1c46", "#59325f", "#f3a6c8"],
+    [24, "#070b1f", "#141a3a", "#a9b8ff"],
+];
+const hours = { morning: 7, day: 12, evening: 18.5, night: 0 };
+
+settings.define([
+    {
+        id: "time", type: "select", label: "Time of day", default: "clock",
+        options: [
+            { value: "clock", label: "Follow the clock" },
+            { value: "morning", label: "Morning" },
+            { value: "day", label: "Day" },
+            { value: "evening", label: "Evening" },
+            { value: "night", label: "Night" },
+        ],
+    },
+]);
+
+function paint() {
+    const now = new Date();
+    const hour = hours[settings.get("time")] ?? now.getHours() + now.getMinutes() / 60;
+    const next = sky.findIndex((s) => s[0] > hour);
+    const [from, to] = [sky[next - 1], sky[next]];
+    const t = (hour - from[0]) / (to[0] - from[0]);
+    const [bgTop, bgBottom, accent] = [1, 2, 3].map((n) => theme.mix(from[n], to[n], t));
+    theme.set({ bgTop, bgBottom, bgGlow: `${accent}40`, accent, ink: "#14162b" });
+}
+
+settings.onChange(paint);
+setInterval(paint, 60_000);
+paint();
+</script>
