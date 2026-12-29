@@ -589,6 +589,24 @@ impl Desk {
                         Do::SelectTracks(u.clone()),
                     ));
                 }
+                if !tracks.is_empty() {
+                    list.push(Entry::new(
+                        Icon::Copy,
+                        tr("Copy tracklist"),
+                        Do::CopyText {
+                            text: crate::palette::format_tracklist_text(name, &tracks),
+                            toast: "Tracklist copied to clipboard",
+                        },
+                    ));
+                    list.push(Entry::new(
+                        Icon::Download,
+                        tr("Export tracklist (M3U8)"),
+                        Do::ExportM3u {
+                            title: name.to_owned(),
+                            tracks: tracks.clone(),
+                        },
+                    ));
+                }
             }
         }
         list.push(Entry::new(Icon::Link, tr("Copy link"), Do::Copy(u)));

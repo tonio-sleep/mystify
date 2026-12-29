@@ -21,11 +21,14 @@ mod display;
 mod dj;
 mod equalizer;
 mod extensions;
+mod focus;
 mod friends_panel;
 mod home;
 mod hotkeys;
 mod i18n;
 mod instance;
+mod now_playing_file;
+mod palette;
 #[cfg(feature = "lab")]
 mod lab;
 mod media;

@@ -115,15 +115,20 @@ Drag single songs or multi-selections onto sidebar playlists, **Liked Songs**, o
 | `Ctrl+H` | Listening history & stats | `Ctrl+Z` | Undo track removal (within 30 s) |
 | `E` | Equalizer & Pitch Shifter | `B` / `Shift+B` | Save or jump track bookmark |
 | `[` / `]` / `\` | Lower / raise / reset pitch | `V` | Cycle Full-Screen visualizer style |
+| `Ctrl+Shift+P` | Command Palette (fuzzy launcher) | `Alt+P` | Start / pause Focus timer |
 
 ---
 
 ## Added Features
 
 - **Real-Time Pitch & Musical Key Shifter:** Shift audio in real time (`−12` to `+12` semitones) with a dual-tap cubic Hann-windowed granular shifter, interactive 12-key chromatic piano strip with Camelot notation (`1A–12A` / `1B–12B`), **This song** vs **All tracks** scope toggle, and quick keyboard controls (`[`, `]`, `\`).
+- **Procedural Ambient Soundscape Mixer & Headphone Crossfeed:** Synthesize stereo **Rain**, **Brown Noise**, **Pink Noise**, and **Vinyl Crackle** directly on the audio thread underneath your music, toggle BS2B-style **Headphone Crossfeed**, or apply one-click **Vibe Modes** (*Lo-Fi Rain*, *Slowed + Reverb*, *Nightcore*, *Deep Focus*, *Clean*).
 - **Studio Spatial Audio & 5 New DSP Effects:** Smooth Left/Right **Stereo Balance**, **Stereo Width** (`0%` Mono to `200%` Extra Wide with one-click **Mono** downmix), 6 additional EQ presets (`Audiophile Warm`, `EDM Club`, `Lo-Fi Chill`, `Nightcore`, `Podcast Clarity`, `Studio Monitor`), and 5 new real-time effects: **Night Mode**, **Vinyl Warmth**, **Concert Hall**, **8D Audio**, and **Vocal Cut (Karaoke)**.
-- **5-Style Full-Screen Audio Visualizer:** Switch between **Bars**, **Mirrored**, **Ribbon**, **Halo**, and **VU Meters** directly from the Full-Screen EQ popover or by pressing `V`.
-- **Listening Streaks, 24-Hour Rhythm & History Export:** View **All time** stats, current & longest listening streaks, peak listening hour, completion rate, and a 24-hour listening distribution chart, plus one-click **Export CSV** and **Export JSON** to Downloads.
+- **Command Palette (`Ctrl+Shift+P`):** Instant fuzzy launcher for playback, themes, DSP vibes, pitch control, focus/sleep timers, navigation, and exports.
+- **Built-In Pomodoro Focus Timer (`Alt+P`):** 25/5, 50/10, and 15/3 work/break presets with a floating top pill, session counter, and optional auto-pause on breaks.
+- **OBS / Streamer Now Playing Export:** Atomically writes `track.txt`, `artist.txt`, `now_playing.txt`, `status.txt`, `lyric.txt`, and `now_playing.json` for OBS, Twitch overlays, and desktop bars.
+- **5-Style Full-Screen Audio Visualizer & Idle Screensaver Mode:** Switch between **Bars**, **Mirrored**, **Ribbon**, **Halo**, and **VU Meters** (`V`), and optionally auto-enter Full-Screen Mode after 2, 5, or 10 minutes of inactivity while playing.
+- **Listening Streaks, 24-Hour Rhythm & History/Playlist Export:** View **All time** stats, current & longest streaks, peak hour, completion rate, and 24-hour rhythm chart; export history as **CSV/JSON**, or copy/export any playlist or album tracklist as text or **M3U8**.
 - **4 New Built-In Themes:** **Obsidian OLED**, **Cyberpunk**, **Matcha**, and **Sakura** added to the Theme Gallery (all contrast-verified).
 - **Track Timestamp Bookmarks:** Press `B` to pin timestamps on any song (clickable markers appear on the seek bar) and `Shift+B` to jump between saved moments.
 

@@ -153,6 +153,10 @@ impl Desk {
                 }
             }
             Do::ExportCancel => self.cancel_export(ctx),
+            Do::ExportM3u { title, tracks } => {
+                let content = crate::palette::format_tracklist_m3u(&title, &tracks);
+                self.jobs.export_playlist_m3u(title, content);
+            }
             Do::Extension(run, id) => self.extensions.press_menu(run, id),
             Do::EditProfile(u) => self.open_profile_edit(ctx, &u),
             Do::CopyProfile(u) => {

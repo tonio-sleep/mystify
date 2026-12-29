@@ -184,6 +184,43 @@ mod tests {
         assert!(!e.toggle_bookmark(uri, 15_500));
         assert_eq!(e.bookmarks(uri), &[45_000]);
     }
+
+    #[test]
+    fn vibe_modes_crossfeed_and_ambient_persist() {
+        let mut e = Extras::default();
+        e.apply_vibe_preset(VibePreset::LofiRain);
+        assert!(e.eq_enabled);
+        assert_eq!(e.eq_effect, EqEffect::VinylWarmth.index() as u8);
+        assert!(e.eq_ambient.rain > 0.2);
+        assert!(e.eq_ambient.vinyl > 0.1);
+
+        // Deep Focus activates BS2B crossfeed + brown noise.
+        e.apply_vibe_preset(VibePreset::DeepFocus);
+        assert!(e.eq_crossfeed > 0.5);
+        assert!(e.eq_ambient.brown > 0.2);
+
+        // Per-output switching preserves crossfeed and ambient layers.
+        let focus_profile = e.profile();
+        e.switch_eq_output(Some("Monitors".into()));
+        e.apply_vibe_preset(VibePreset::Clean);
+        assert_eq!(e.eq_crossfeed, 0.);
+        assert!(!e.eq_ambient.any_active());
+        assert_eq!(e.eq_pitch_semitones, 0.);
+        e.switch_eq_output(None);
+        assert_eq!(e.profile(), focus_profile);
+        let cfg = e.eq_config();
+        assert!(cfg.crossfeed > 0.5);
+        assert!(cfg.ambient.brown > 0.2);
+
+        // Nightcore raises pitch, Slowed+Reverb lowers it, Clean resets everything.
+        e.apply_vibe_preset(VibePreset::Nightcore);
+        assert!(e.eq_pitch_semitones > 1.);
+        e.apply_vibe_preset(VibePreset::SlowedReverb);
+        assert!(e.eq_pitch_semitones < -1.);
+        e.apply_vibe_preset(VibePreset::Clean);
+        assert_eq!(e.eq_pitch_semitones, 0.);
+        assert!(!e.eq_ambient.any_active());
+    }
 }
 const ALL: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 const LABELS: [&str; 12] = [
@@ -243,6 +280,39 @@ pub struct Profile {
     balance: f32,
     #[serde(default)]
     stereo_width: Option<f32>,
+    #[serde(default)]
+    crossfeed: f32,
+    #[serde(default)]
+    ambient: mystify_player::AmbientLevels,
+}
+
+/// One-click curated audio vibe recipes combining EQ, DSP effects, pitch, crossfeed, and ambient layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VibePreset {
+    LofiRain,
+    SlowedReverb,
+    Nightcore,
+    DeepFocus,
+    Clean,
+}
+
+impl VibePreset {
+    pub const ALL: [Self; 5] = [
+        Self::LofiRain,
+        Self::SlowedReverb,
+        Self::Nightcore,
+        Self::DeepFocus,
+        Self::Clean,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LofiRain => "Lo-Fi Rain",
+            Self::SlowedReverb => "Slowed + Reverb",
+            Self::Nightcore => "Nightcore",
+            Self::DeepFocus => "Deep Focus",
+            Self::Clean => "Clean",
+        }
+    }
 }
 
 /// Chromatic note names with Major (B) and relative-minor-parallel (A) Camelot keys.
@@ -298,6 +368,8 @@ impl Extras {
             pitch_semitones: self.eq_pitch_semitones,
             balance: self.eq_balance,
             stereo_width: self.eq_stereo_width,
+            crossfeed: self.eq_crossfeed,
+            ambient: self.eq_ambient,
         }
     }
     fn set_curve(&mut self, c: Curve) {
@@ -331,6 +403,12 @@ impl Extras {
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0., 2.))
             .filter(|v| (v - 1.).abs() > 0.001);
+        self.eq_crossfeed = if p.crossfeed.is_finite() {
+            p.crossfeed.clamp(0., 1.)
+        } else {
+            0.
+        };
+        self.eq_ambient = p.ambient.sanitized();
         self.eq_name = p.name.filter(|n| {
             self.eq_saved
                 .iter()
@@ -343,7 +421,62 @@ impl Extras {
         cfg.pitch_semitones = self.eq_pitch_semitones;
         cfg.balance = self.eq_balance;
         cfg.stereo_width = self.eq_stereo_width.unwrap_or(1.);
+        cfg.crossfeed = self.eq_crossfeed;
+        cfg.ambient = self.eq_ambient.sanitized();
         cfg
+    }
+    pub fn apply_vibe_preset(&mut self, vibe: VibePreset) {
+        let preset_idx = |name: &str| EQ_PRESETS.iter().position(|(n, _)| *n == name).unwrap_or(0);
+        match vibe {
+            VibePreset::LofiRain => {
+                self.eq_enabled = true;
+                self.preset(preset_idx("Lo-Fi Chill"));
+                self.eq_effect = EqEffect::VinylWarmth.index() as u8;
+                self.eq_pitch_semitones = 0.;
+                self.eq_ambient = mystify_player::AmbientLevels {
+                    rain: 0.35,
+                    brown: 0.,
+                    pink: 0.,
+                    vinyl: 0.25,
+                };
+            }
+            VibePreset::SlowedReverb => {
+                self.eq_enabled = true;
+                self.preset(preset_idx("Audiophile Warm"));
+                self.eq_effect = EqEffect::ConcertHall.index() as u8;
+                self.eq_pitch_semitones = -2.;
+                self.eq_ambient = mystify_player::AmbientLevels::default();
+            }
+            VibePreset::Nightcore => {
+                self.eq_enabled = true;
+                self.preset(preset_idx("Nightcore"));
+                self.eq_effect = EqEffect::None.index() as u8;
+                self.eq_pitch_semitones = 3.;
+                self.eq_ambient = mystify_player::AmbientLevels::default();
+            }
+            VibePreset::DeepFocus => {
+                self.eq_enabled = true;
+                self.preset(preset_idx("Studio Monitor"));
+                self.eq_effect = EqEffect::None.index() as u8;
+                self.eq_pitch_semitones = 0.;
+                self.eq_crossfeed = 0.7;
+                self.eq_ambient = mystify_player::AmbientLevels {
+                    rain: 0.,
+                    brown: 0.30,
+                    pink: 0.,
+                    vinyl: 0.,
+                };
+            }
+            VibePreset::Clean => {
+                self.preset(0);
+                self.eq_effect = EqEffect::None.index() as u8;
+                self.eq_pitch_semitones = 0.;
+                self.eq_balance = 0.;
+                self.eq_stereo_width = None;
+                self.eq_crossfeed = 0.;
+                self.eq_ambient = mystify_player::AmbientLevels::default();
+            }
+        }
     }
     pub fn validate_eq(&mut self) {
         self.restore_profile(self.profile());
@@ -439,8 +572,8 @@ impl Desk {
         let top = low + if name_row { 48. } else { 0. };
         let view = top + if tiny && remote { 24. } else { 0. };
         let trim = if narrow && manual { 38. } else { 0. };
-        let spatial_extra = if narrow { 40. } else { 0. };
-        let card = ui.allocate(vec2(width, 610. + view + trim + spatial_extra));
+        let spatial_extra = if narrow { 146. } else { 0. };
+        let card = ui.allocate(vec2(width, 804. + view + trim + spatial_extra));
         if !card.intersects(&ui.clip) {
             return;
         }
@@ -781,6 +914,102 @@ impl Desk {
             self.extra.eq_stereo_width = if is_mono { None } else { Some(0.) };
         }
 
+        // Headphone Crossfeed (BS2B acoustic stereo bleed for natural headphone listening).
+        let cf_y = sy + if narrow { 82. } else { 42. };
+        let cf_row = line(cf_y, 34.);
+        let mut cf = self.extra.eq_crossfeed;
+        let cf_pct = if cf < 0.02 { tr("Off").to_owned() } else { format!("{:.0}%", cf * 100.) };
+        let cf_lbl = format!("{} · {cf_pct}", tr("Headphone crossfeed"));
+        let cf_lbl_w = (w * 0.40).clamp(156., 230.);
+        let (cfr_lbl, _) = hit(ui, "eq-crossfeed-reset", sub(cf_row, 0., 0., cf_lbl_w, 34.), tr("Turn off crossfeed"));
+        text(ui, sub(cf_row, 0., 0., cf_lbl_w, 34.), &cf_lbl, 13., Weight::Semibold, if cf > 0.02 { accent_color() } else { WHITE });
+        if cfr_lbl.clicked() {
+            self.extra.eq_crossfeed = 0.;
+        }
+        let cf_slider_w = (w - cf_lbl_w - 8.).min(260.).max(60.);
+        let cfr = ui.in_rect("eq-crossfeed", sub(cf_row, cf_lbl_w + 8., 1., cf_slider_w, 32.), |ui| {
+            ui.add(Slider::new(&mut cf, 0.0..=1.0).width(cf_slider_w).scale(0.56).step(0.05).tint(WHITE).track_color(Color::white(0.18)))
+        });
+        ui.ctx.access_label(cfr.id, tr("Headphone crossfeed"));
+        held |= cfr.held;
+        if cfr.changed() {
+            self.extra.eq_crossfeed = if cf < 0.03 { 0. } else { cf };
+        }
+
+        // One-Click Vibe Modes (Lo-Fi Rain, Slowed + Reverb, Nightcore, Deep Focus, Clean).
+        let vy = cf_y + 42.;
+        ui.painter().fill(line(vy - 4., 1.), 0., tone(0.08));
+        let vibe_cols = if narrow { 3 } else { 5 };
+        let vibe_h = if narrow { 66. } else { 32. };
+        let vibe_area = line(vy + 4., vibe_h);
+        ui.in_rect("eq-vibes", vibe_area, |ui| {
+            for (i, a) in cells(ui, VibePreset::ALL.len(), vibe_cols, vec2(6., 4.), 28.) {
+                let vibe = VibePreset::ALL[i];
+                if chip(ui, ("eq-vibe", i), a, tr(vibe.label()), 12., false) {
+                    self.extra.apply_vibe_preset(vibe);
+                }
+            }
+        });
+
+        // Procedural Ambient Soundscape Mixer (Rain, Brown Noise, Pink Noise, Vinyl Crackle).
+        let ay = vy + vibe_h + 14.;
+        ui.painter().fill(line(ay - 4., 1.), 0., tone(0.08));
+        let ahead = line(ay + 2., 28.);
+        let amb_active = self.extra.eq_ambient.any_active();
+        text(ui, sub(ahead, 0., 0., (w - 86.).max(40.), 28.), tr("Ambient Soundscape Mixer"), 13.5, Weight::Semibold, if amb_active { accent_color() } else { WHITE });
+        if amb_active {
+            let clr_w = (ui.ctx.measure(tr("Silence"), 12., Weight::Semibold).x + 22.).max(64.);
+            if chip(ui, "eq-amb-clear", sub(ahead, w - clr_w, 1., clr_w, 26.), tr("Silence"), 12., false) {
+                self.extra.eq_ambient = mystify_player::AmbientLevels::default();
+            }
+        }
+        let amb_cols = if narrow { 1 } else { 2 };
+        let amb_cell_w = if narrow { w } else { (w - 16.) * 0.5 };
+        let mut amb = self.extra.eq_ambient;
+        let amb_items: [(&str, &str, f32); 4] = [
+            ("rain", tr("Rain"), amb.rain),
+            ("brown", tr("Brown noise"), amb.brown),
+            ("pink", tr("Pink noise"), amb.pink),
+            ("vinyl", tr("Vinyl crackle"), amb.vinyl),
+        ];
+        for (i, (key, label, mut val)) in amb_items.into_iter().enumerate() {
+            let col = i % amb_cols;
+            let row_i = i / amb_cols;
+            let ax = col as f32 * (amb_cell_w + 16.);
+            let row_r = sub(line(ay + 34. + row_i as f32 * 36., 32.), ax, 0., amb_cell_w, 32.);
+            let lbl_w = (amb_cell_w * 0.46).clamp(112., 154.);
+            let pct = if val < 0.02 { tr("Off").to_owned() } else { format!("{:.0}%", val * 100.) };
+            let txt = format!("{label} · {pct}");
+            let (ar_lbl, _) = hit(ui, ("eq-amb-lbl", key), sub(row_r, 0., 0., lbl_w, 32.), label);
+            text(ui, sub(row_r, 0., 0., lbl_w, 32.), &txt, 12.5, Weight::Medium, if val > 0.02 { accent_color() } else { MUTED });
+            if ar_lbl.clicked() {
+                val = if val > 0.02 { 0. } else { 0.35 };
+                match i {
+                    0 => amb.rain = val,
+                    1 => amb.brown = val,
+                    2 => amb.pink = val,
+                    _ => amb.vinyl = val,
+                }
+                self.extra.eq_ambient = amb;
+            }
+            let sl_w = (amb_cell_w - lbl_w - 6.).max(52.);
+            let sr = ui.in_rect(("eq-amb-sl", key), sub(row_r, lbl_w + 6., 0., sl_w, 32.), |ui| {
+                ui.add(Slider::new(&mut val, 0.0..=1.0).width(sl_w).scale(0.54).step(0.05).tint(WHITE).track_color(Color::white(0.18)))
+            });
+            ui.ctx.access_label(sr.id, label);
+            held |= sr.held;
+            if sr.changed() {
+                let clean = if val < 0.03 { 0. } else { val };
+                match i {
+                    0 => amb.rain = clean,
+                    1 => amb.brown = clean,
+                    2 => amb.pink = clean,
+                    _ => amb.vinyl = clean,
+                }
+                self.extra.eq_ambient = amb;
+            }
+        }
+
         if before != self.extra.profile() {
             if !self.v.eq.dragging {
                 self.v.eq.undo = Some(before);
@@ -795,6 +1024,14 @@ impl Desk {
         if persist {
             self.save()
         }
+    }
+
+    pub fn apply_vibe(&mut self, ctx: &mut Context, vibe: VibePreset) {
+        self.extra.apply_vibe_preset(vibe);
+        self.player.equalizer().configure(self.extra.eq_config());
+        self.save();
+        ctx.toast(Some(Icon::Sliders), format!("{} · {}", tr("Vibe"), tr(vibe.label())));
+        ctx.request_repaint();
     }
 
     fn preset_editor(&mut self, ui: &mut Ui, a: Rect) -> bool {

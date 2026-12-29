@@ -127,6 +127,13 @@ impl Desk {
             Event::UpnpStopped(id) => self.upnp_stopped(ctx, &id),
             Event::PictureShared(result) => self.picture_shared(ctx, result),
             Event::HistoryExported(result) => self.history_exported(ctx, result),
+            Event::M3uExported(result) => match result {
+                Ok(path) => {
+                    ctx.toast(Some(Icon::Check), tr("Playlist exported as M3U8 to Downloads"));
+                    css::open_folder(&path);
+                }
+                Err(message) => ctx.toast(Some(Icon::Warning), message),
+            },
             Event::DownloadProgress(uri, title, done, total) => self.download_progress(ctx, &uri, &title, done, total),
             Event::DownloadDone(uri, outcome) => self.download_done(ctx, &uri, outcome),
             Event::ExportProgress(id, title, done, total) => self.export_progress(ctx, id, &title, done, total),

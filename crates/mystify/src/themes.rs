@@ -5,7 +5,7 @@ use css::{Base, CustomTheme};
 
 mod editor;
 pub mod files;
-mod gallery;
+pub mod gallery;
 pub use files::{folder, is_own, Library, PICTURE};
 
 pub const FONT: &str = "Spotify Mix UI";

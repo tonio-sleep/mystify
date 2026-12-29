@@ -314,6 +314,10 @@ enum Do {
         pick: bool,
     },
     ExportCancel,
+    ExportM3u {
+        title: String,
+        tracks: Vec<Track>,
+    },
     SelectTracks(String),
     EditProfile(String),
     CopyProfile(String),

@@ -74,6 +74,30 @@ impl EqEffect {
     }
 }
 
+/// Procedural ambient soundscape layer levels (`0.0..=1.0`), synthesized in real time on the audio thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AmbientLevels {
+    pub rain: f32,
+    pub brown: f32,
+    pub pink: f32,
+    pub vinyl: f32,
+}
+
+impl AmbientLevels {
+    pub fn sanitized(self) -> Self {
+        Self {
+            rain: finite(self.rain).clamp(0., 1.),
+            brown: finite(self.brown).clamp(0., 1.),
+            pink: finite(self.pink).clamp(0., 1.),
+            vinyl: finite(self.vinyl).clamp(0., 1.),
+        }
+    }
+    pub fn any_active(self) -> bool {
+        self.rain > 0.005 || self.brown > 0.005 || self.pink > 0.005 || self.vinyl > 0.005
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EqConfig {
     pub enabled: bool,
@@ -87,6 +111,10 @@ pub struct EqConfig {
     pub balance: f32,
     /// Stereo width (`0.0` Mono, `1.0` Natural stereo, `2.0` Extra wide).
     pub stereo_width: f32,
+    /// BS2B-style acoustic headphone crossfeed (`0.0` off .. `1.0` full natural speaker-like bleed).
+    pub crossfeed: f32,
+    /// Procedural ambient soundscape layers mixed smoothly under playback.
+    pub ambient: AmbientLevels,
 }
 
 impl Default for EqConfig {
@@ -99,6 +127,8 @@ impl Default for EqConfig {
             pitch_semitones: 0.,
             balance: 0.,
             stereo_width: 1.,
+            crossfeed: 0.,
+            ambient: AmbientLevels::default(),
         }
     }
 }
@@ -133,6 +163,8 @@ impl EqConfig {
         } else {
             1.
         };
+        self.crossfeed = finite(self.crossfeed).clamp(0., 1.);
+        self.ambient = self.ambient.sanitized();
         self
     }
     // Squared magnitude of the same cascade used for playback. Compute off
@@ -615,9 +647,110 @@ pub(crate) struct EqRuntime {
     cur_width: f32,
     karaoke_lp: Biquad,
     karaoke_bass_state: State,
+    target_crossfeed: f32,
+    cur_crossfeed: f32,
+    crossfeed_delay: [DelayLine; 2],
+    crossfeed_delay_samples: f32,
+    crossfeed_lp: [f32; 2],
+    crossfeed_alpha: f32,
+    target_ambient: AmbientLevels,
+    cur_ambient: AmbientLevels,
+    ambient_synth: Vec<AmbientSynth>,
     limiter: SoftLimiter,
     capture: bool,
 }
+
+/// Zero-allocation procedural ambient generator (Rain, Brown, Pink, Vinyl Crackle) per channel.
+struct AmbientSynth {
+    seed: u64,
+    brown: f32,
+    pink: [f32; 3],
+    rain_lp: f32,
+    rain_hp: f32,
+    rain_prev: f32,
+    rain_drop: f32,
+    rain_swell: f64,
+    vinyl_pop: f32,
+    vinyl_lp: f32,
+}
+
+impl AmbientSynth {
+    fn new(channel: usize) -> Self {
+        let seed = 0x9E37_79B9_7F4A_7C15_u64 ^ (channel as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        Self {
+            seed,
+            brown: 0.,
+            pink: [0.; 3],
+            rain_lp: 0.,
+            rain_hp: 0.,
+            rain_prev: 0.,
+            rain_drop: 0.,
+            rain_swell: channel as f64 * 1.4,
+            vinyl_pop: 0.,
+            vinyl_lp: 0.,
+        }
+    }
+
+    #[inline]
+    fn next_u32(&mut self) -> u32 {
+        let mut x = self.seed;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.seed = x;
+        ((x.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 32) as u32
+    }
+
+    #[inline]
+    fn white(&mut self) -> f32 {
+        (self.next_u32() as f32 / (u32::MAX as f32 * 0.5)) - 1.0
+    }
+
+    #[inline]
+    fn sample(&mut self, levels: AmbientLevels, fs: f32) -> f32 {
+        let w = self.white();
+        let mut out = 0f32;
+        if levels.brown > 0.0005 {
+            self.brown = ((self.brown + 0.024 * w) / 1.024).clamp(-1., 1.);
+            out += self.brown * 0.24 * levels.brown;
+        }
+        if levels.pink > 0.0005 || levels.rain > 0.0005 {
+            self.pink[0] = 0.99765 * self.pink[0] + w * 0.0990460;
+            self.pink[1] = 0.96300 * self.pink[1] + w * 0.2965164;
+            self.pink[2] = 0.57000 * self.pink[2] + w * 1.0526913;
+            let pink = (self.pink[0] + self.pink[1] + self.pink[2] + w * 0.1848) * 0.18;
+            if levels.pink > 0.0005 {
+                out += pink * 0.22 * levels.pink;
+            }
+            if levels.rain > 0.0005 {
+                // Shape rain into soft band-passed rainfall + gentle wind swell + sparse droplets.
+                self.rain_lp += (pink - self.rain_lp) * 0.34;
+                self.rain_hp = 0.92 * (self.rain_hp + self.rain_lp - self.rain_prev);
+                self.rain_prev = self.rain_lp;
+                self.rain_swell = (self.rain_swell + 0.55 / fs as f64) % std::f64::consts::TAU;
+                let swell = 0.85 + 0.15 * self.rain_swell.sin() as f32;
+                let r = self.next_u32();
+                if (r & 0x1FFF) == 0 {
+                    self.rain_drop += 0.22 * ((r >> 16) as f32 / 65535.0);
+                }
+                self.rain_drop *= 0.965;
+                out += (self.rain_hp * 0.72 * swell + self.rain_drop * 0.18) * 0.34 * levels.rain;
+            }
+        }
+        if levels.vinyl > 0.0005 {
+            self.vinyl_lp += (w - self.vinyl_lp) * 0.12;
+            let r = self.next_u32();
+            if (r & 0x3FFF) == 0 {
+                let sign = if (r & 0x4000) != 0 { 1. } else { -1. };
+                self.vinyl_pop = sign * (0.18 + 0.28 * ((r >> 16) as f32 / 65535.0));
+            }
+            self.vinyl_pop *= 0.84;
+            out += (self.vinyl_lp * 0.055 + self.vinyl_pop * 0.24) * levels.vinyl;
+        }
+        out.clamp(-0.45, 0.45)
+    }
+}
+
 fn pitch_window_samples(fs: f32) -> usize {
     ((fs * 0.046).round() as usize).clamp(512, 8192)
 }
@@ -677,6 +810,9 @@ impl EqRuntime {
         let active_effect = wanted_effect;
         let effect_mix = if active_effect == EqEffect::None { 0. } else { 1. };
         let pitch_mix = if cfg.pitch_semitones.abs() > 0.01 { 1. } else { 0. };
+        let crossfeed_delay_samples = (fs * 0.00028).clamp(1., 64.);
+        let crossfeed_buf = crossfeed_delay_samples.ceil() as usize + 8;
+        let crossfeed_alpha = 1. - (-std::f32::consts::TAU * 700. / fs).exp();
         let mut rt = Self {
             shared,
             version,
@@ -712,6 +848,15 @@ impl EqRuntime {
             cur_width: cfg.stereo_width,
             karaoke_lp: Biquad::lowpass(fs, 180., 0.707),
             karaoke_bass_state: State::default(),
+            target_crossfeed: cfg.crossfeed,
+            cur_crossfeed: cfg.crossfeed,
+            crossfeed_delay: [DelayLine::new(crossfeed_buf), DelayLine::new(crossfeed_buf)],
+            crossfeed_delay_samples,
+            crossfeed_lp: [0.; 2],
+            crossfeed_alpha,
+            target_ambient: cfg.ambient,
+            cur_ambient: cfg.ambient,
+            ambient_synth: (0..channels.max(1)).map(AmbientSynth::new).collect(),
             limiter: SoftLimiter::new(fs),
             capture: false,
         };
@@ -741,6 +886,8 @@ impl EqRuntime {
                 self.target_pitch = cfg.pitch_semitones;
                 self.target_balance = cfg.balance;
                 self.target_width = cfg.stereo_width;
+                self.target_crossfeed = cfg.crossfeed;
+                self.target_ambient = cfg.ambient;
                 self.version = ver;
             }
         }
@@ -1088,6 +1235,27 @@ impl EqRuntime {
             frame[0] = mid + side;
             frame[1] = mid - side;
         }
+        // BS2B-style acoustic headphone crossfeed (0.28 ms interaural delay + 700 Hz warm bleed).
+        let dcf = self.target_crossfeed - self.cur_crossfeed;
+        self.cur_crossfeed = if dcf.abs() < 0.0005 {
+            self.target_crossfeed
+        } else {
+            self.cur_crossfeed + dcf * self.ramp
+        };
+        if frame.len() >= 2 && self.cur_crossfeed > 0.0005 {
+            let l = frame[0];
+            let r = frame[1];
+            let dl = self.crossfeed_delay[0].read(self.crossfeed_delay_samples);
+            let dr = self.crossfeed_delay[1].read(self.crossfeed_delay_samples);
+            self.crossfeed_delay[0].write(l);
+            self.crossfeed_delay[1].write(r);
+            self.crossfeed_lp[0] += (dl - self.crossfeed_lp[0]) * self.crossfeed_alpha;
+            self.crossfeed_lp[1] += (dr - self.crossfeed_lp[1]) * self.crossfeed_alpha;
+            let bleed = self.cur_crossfeed * 0.34;
+            let direct = 1. - self.cur_crossfeed * 0.16;
+            frame[0] = l * direct + self.crossfeed_lp[1] * bleed;
+            frame[1] = r * direct + self.crossfeed_lp[0] * bleed;
+        }
         // Stereo balance (constant-power panning: -1 = full Left, 0 = Center, +1 = full Right).
         if frame.len() >= 2 && self.cur_balance.abs() > 0.0005 {
             let b = self.cur_balance.clamp(-1., 1.);
@@ -1095,6 +1263,24 @@ impl EqRuntime {
                 frame[1] *= (1. + b).max(0.).sqrt();
             } else {
                 frame[0] *= (1. - b).max(0.).sqrt();
+            }
+        }
+        // Procedural ambient soundscape layers (Rain, Brown, Pink, Vinyl Crackle).
+        let ramp_amb = |cur: &mut f32, target: f32, r: f32| {
+            let d = target - *cur;
+            *cur = if d.abs() < 0.0005 { target } else { *cur + d * r };
+        };
+        ramp_amb(&mut self.cur_ambient.rain, self.target_ambient.rain, self.effect_ramp);
+        ramp_amb(&mut self.cur_ambient.brown, self.target_ambient.brown, self.effect_ramp);
+        ramp_amb(&mut self.cur_ambient.pink, self.target_ambient.pink, self.effect_ramp);
+        ramp_amb(&mut self.cur_ambient.vinyl, self.target_ambient.vinyl, self.effect_ramp);
+        if self.cur_ambient.any_active() {
+            let fs = self.fs;
+            let amb = self.cur_ambient;
+            for (c, x) in frame.iter_mut().enumerate() {
+                if let Some(synth) = self.ambient_synth.get_mut(c) {
+                    *x += synth.sample(amb, fs);
+                }
             }
         }
         if self.capture {
@@ -1501,5 +1687,59 @@ mod tests {
         let b_rms = (bass_rms / 24000.).sqrt();
         assert!(v_rms < 0.02, "center vocal should be attenuated: {v_rms}");
         assert!(b_rms > 0.15, "center bass should be preserved: {b_rms}");
+    }
+
+    #[test]
+    fn headphone_crossfeed_bleeds_warm_lows_across_channels() {
+        let eq = Arc::new(EqShared::new());
+        let mut cfg = EqConfig::default();
+        cfg.crossfeed = 1.0;
+        eq.configure(cfg);
+        let fs = 48000f32;
+        let mut rt = EqRuntime::new(eq, fs, 2);
+        let mut right_rms = 0f64;
+        for n in 0..24000 {
+            // Hard-panned left 220 Hz tone; right channel starts silent.
+            let s = (std::f32::consts::TAU * 220. * n as f32 / fs).sin() * 0.4;
+            let mut frame = [s, 0.];
+            rt.frame(&mut frame, 1.);
+            assert!(frame[0].is_finite() && frame[1].is_finite());
+            if n > 12000 {
+                right_rms += (frame[1] as f64).powi(2);
+            }
+        }
+        let bleed = (right_rms / 12000.).sqrt();
+        assert!(bleed > 0.03 && bleed < 0.25, "unexpected crossfeed bleed: {bleed}");
+    }
+
+    #[test]
+    fn procedural_ambient_layers_are_audible_stereo_and_bounded() {
+        let layers = [
+            AmbientLevels { rain: 0.7, ..Default::default() },
+            AmbientLevels { brown: 0.7, ..Default::default() },
+            AmbientLevels { pink: 0.7, ..Default::default() },
+            AmbientLevels { vinyl: 0.7, ..Default::default() },
+        ];
+        for amb in layers {
+            let eq = Arc::new(EqShared::new());
+            let mut cfg = EqConfig::default();
+            cfg.ambient = amb;
+            eq.configure(cfg);
+            let mut rt = EqRuntime::new(eq, 48000., 2);
+            let mut energy = 0f64;
+            let mut stereo_diff = 0f64;
+            let mut peak = 0f32;
+            for _ in 0..24000 {
+                let mut frame = [0., 0.];
+                rt.frame(&mut frame, 1.);
+                assert!(frame[0].is_finite() && frame[1].is_finite());
+                peak = peak.max(frame[0].abs()).max(frame[1].abs());
+                energy += (frame[0] as f64).powi(2);
+                stereo_diff += (frame[0] - frame[1]).abs() as f64;
+            }
+            assert!(peak <= 0.6, "ambient layer too loud: {amb:?} peak={peak}");
+            assert!(energy > 0.1, "ambient layer silent: {amb:?} energy={energy}");
+            assert!(stereo_diff > 1.0, "ambient layer not stereo decorrelated: {amb:?}");
+        }
     }
 }

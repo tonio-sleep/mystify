@@ -1138,6 +1138,21 @@ pub struct Extras {
     /// Stereo width (`0.0` Mono, `1.0` Natural, `2.0` Extra Wide). `None` means natural (`1.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eq_stereo_width: Option<f32>,
+    /// BS2B-style acoustic headphone crossfeed (`0.0..=1.0`).
+    #[serde(default)]
+    pub eq_crossfeed: f32,
+    /// Procedural ambient soundscape layer volumes (Rain, Brown, Pink, Vinyl Crackle).
+    #[serde(default)]
+    pub eq_ambient: mystify_player::AmbientLevels,
+    /// Whether the Pomodoro focus timer pauses playback on break and resumes on focus.
+    #[serde(default)]
+    pub focus_pause_on_break: bool,
+    /// Write live Now Playing metadata & lyrics files for OBS / Streamer / desktop overlays.
+    #[serde(default)]
+    pub now_playing_export: bool,
+    /// Minutes of inactivity while playing before auto-entering Full-Screen Mode (`0` = Off).
+    #[serde(default)]
+    pub idle_fullscreen_mins: u8,
     pub eq_saved: Vec<(String, equalizer::Curve)>,
     pub eq_devices: HashMap<String, equalizer::Profile>,
     pub eq_name: Option<String>,
@@ -1465,6 +1480,9 @@ pub struct View {
     pub device_profiles: device_profiles::Monitor,
     pub collection_tools: collection_tools::View,
     pub listening: listening::Listening,
+    pub focus: focus::FocusState,
+    pub np_export: now_playing_file::NowPlayingExporter,
+    pub palette: palette::PaletteState,
     #[cfg(all(test, feature = "lab"))]
     pub test_interface: Option<std::path::PathBuf>,
     pub card_seq: u64,

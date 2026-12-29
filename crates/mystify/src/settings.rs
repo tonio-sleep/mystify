@@ -3,7 +3,7 @@ use super::*;
 use std::cell::Cell;
 use menus::Menu;
 
-const SHORTCUTS: [(&str, &str); 24] = [
+const SHORTCUTS: [(&str, &str); 26] = [
     ("Space", "Play or pause"),
     ("Ctrl ← →", "Previous or next"),
     ("Shift ← →", "5 seconds back or ahead"),
@@ -12,10 +12,12 @@ const SHORTCUTS: [(&str, &str); 24] = [
     ("Ctrl ↑ ↓", "Volume"),
     ("M", "Mute"),
     ("Ctrl K", "Search"),
+    ("Ctrl Shift P", "Command Palette"),
     ("Ctrl J", "Jump to current song"),
     ("Ctrl H", "Listening history"),
     ("Ctrl Z", "Undo removal or playback change"),
     ("Alt ← →", "Back or forward"),
+    ("Alt P", "Start or pause Focus timer"),
     ("L", "Lyrics"),
     ("Q", "Queue"),
     ("E", "Equalizer & Pitch Shifter"),
@@ -460,6 +462,44 @@ impl Desk {
                         (true, false) => tr("Closing the window quits Mystify."),
                     },
                 );
+                let b = this.setting(ui, tr("Focus timer (Pomodoro)"));
+                ui.in_rect("focus-presets", b, |ui| {
+                    let count = if this.v.focus.is_active() { 4 } else { 3 };
+                    for (i, a) in cells(ui, count, count, vec2(6., 0.), 32.) {
+                        if i < focus::FOCUS_PRESETS.len() {
+                            let preset = focus::FOCUS_PRESETS[i];
+                            let on = this.v.focus.is_active()
+                                && this.v.focus.focus_secs == u64::from(preset.focus_mins) * 60;
+                            if chip(ui, ("focus-preset", i), a, preset.label, 12.5, on) {
+                                this.start_focus_timer(ui.ctx, preset.focus_mins, preset.break_mins);
+                            }
+                        } else if chip(ui, "focus-stop", a, tr("Stop"), 12.5, false) {
+                            this.stop_focus_timer(ui.ctx);
+                        }
+                    }
+                });
+                if this.setting_switch(ui, tr("Pause music during focus breaks"), this.extra.focus_pause_on_break) {
+                    this.extra.focus_pause_on_break ^= true;
+                    this.save();
+                }
+                setting_hint(ui, tr("Start or pause anytime with Alt+P or the Command Palette (Ctrl+Shift+P)."));
+                if this.setting_switch(ui, tr("OBS / Streamer Now Playing file export"), this.extra.now_playing_export) {
+                    this.extra.now_playing_export ^= true;
+                    this.save();
+                }
+                if this.extra.now_playing_export {
+                    let dir = now_playing_file::export_dir();
+                    setting_hint(
+                        ui,
+                        &format!("{}: {}", tr("Writes track.txt, artist.txt, lyric.txt & now_playing.json to"), dir.display()),
+                    );
+                    ui.horizontal(|ui| {
+                        if action(ui, tr("Open folder"), Icon::Folder, false) {
+                            let _ = std::fs::create_dir_all(&dir);
+                            css::open_folder(&dir.join("now_playing.json"));
+                        }
+                    });
+                }
             },
         );
     }
@@ -677,6 +717,26 @@ impl Desk {
                     this.extra.canvas ^= true;
                     this.save()
                 }
+                let idle_b = this.setting(ui, tr("Idle Full-Screen Mode"));
+                let idle_opts = [0u8, 2, 5, 10];
+                let idle_labels = [tr("Off"), tr("2 min"), tr("5 min"), tr("10 min")];
+                let mut idle_idx = idle_opts
+                    .iter()
+                    .position(|&m| m == this.extra.idle_fullscreen_mins)
+                    .unwrap_or(0);
+                if ui
+                    .in_rect("idle-fullscreen", idle_b, |ui| {
+                        ui.add(Segmented::new(&mut idle_idx, &idle_labels).width(idle_b.width()))
+                    })
+                    .changed()
+                {
+                    this.extra.idle_fullscreen_mins = idle_opts[idle_idx];
+                    this.save();
+                }
+                setting_hint(
+                    ui,
+                    tr("Automatically opens Full-Screen album art, lyrics, and visualizer after inactivity while playing."),
+                );
                 if this.setting_switch(ui, tr("Custom CSS (hot-reload)"), this.extra.custom_css) {
                     this.extra.custom_css ^= true;
                     this.save();

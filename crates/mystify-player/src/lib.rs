@@ -18,7 +18,7 @@ use loader::{Load, Loaded, Loader};
 use mystify_audio::{DecodedAudio, Loudness, Player as AudioOutput, StreamDecoder};
 pub use mystify_audio::{EQ_BANDS, EQ_FREQUENCIES, EQ_MAX_DB, PITCH_MAX_SEMITONES};
 pub use mystify_audio::{Blend, Curve, CurvePoint, EqBlend, FilterBlend, VolumeBlend};
-pub use mystify_audio::{eq::{EqConfig, EqEffect, EqShared, BASIC, PRO_FREQ}, Spectrum};
+pub use mystify_audio::{eq::{AmbientLevels, EqConfig, EqEffect, EqShared, BASIC, PRO_FREQ}, Spectrum};
 use mystify_core::catalog::{self, Track};
 use mystify_core::{ApiClient, AudioCache, AuthSession, SpClient, SpotifyError};
 

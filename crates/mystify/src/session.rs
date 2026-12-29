@@ -1993,6 +1993,9 @@ impl Desk {
         self.tick_listening();
         self.tick_output_profile();
         self.tick_everyday(ctx);
+        self.tick_focus(ctx);
+        self.tick_now_playing_file();
+        self.tick_idle_screensaver(ctx);
         self.discover_tick(ctx);
         self.poll_playlist_add(ctx);
         self.poll_queued_changes(ctx);

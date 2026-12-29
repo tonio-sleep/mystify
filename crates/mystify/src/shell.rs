@@ -186,6 +186,23 @@ impl Desk {
             keys.retain(|(key, m)| !(*key == k && m.command));
             keys.len() != count
         };
+        {
+            let before = ctx.input.keys.len();
+            ctx.input.keys.retain(|(key, m)| {
+                !(matches!(key, Key::Char('p') | Key::Char('P')) && m.command && m.shift)
+            });
+            if ctx.input.keys.len() != before {
+                if self.v.palette.open {
+                    self.close_command_palette(ctx);
+                } else {
+                    self.open_command_palette(ctx);
+                }
+                return;
+            }
+        }
+        if self.v.palette.open {
+            return;
+        }
         if (self.editing_mix() || self.mixer.confirm.is_some()) && css::spotify() {
             self.mix_keys(ctx);
             return;
@@ -215,6 +232,10 @@ impl Desk {
             keys.retain(|(key, m)| editing || !(*key == k && m.alt && !m.command && !m.shift));
             keys.len() != count
         };
+        if !editing && alt(ctx, Key::Char('p')) {
+            self.toggle_focus_timer(ctx);
+            return;
+        }
         if !editing && (ctx.input.take_back() || alt(ctx, Key::Left)) {
             ctx.close_popups();
             self.history_back();
@@ -936,6 +957,8 @@ impl Desk {
             self.updater.show(ctx, self.extra.reduce);
         }
         self.dj_dismiss(ctx);
+        self.focus_pill(ctx);
+        self.command_palette(ctx);
         self.draw_song_drag_preview(ctx);
     }
     /// The page of the current route with its transitions. `insets` keep room for bars that

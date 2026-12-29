@@ -81,6 +81,7 @@ pub enum Event {
     UpnpStopped(String),
     PictureShared(listening::picture::Shared),
     HistoryExported(Result<std::path::PathBuf, &'static str>),
+    M3uExported(Result<std::path::PathBuf, &'static str>),
     /// Songs played before a restart, the latest first.
     Earlier(Vec<Track>),
     /// The listener's playlists for the menu of a heart, what is in one of them, and the end of it.
@@ -114,6 +115,29 @@ impl Jobs {
         if self.tx.send(event).is_ok() && !self.woken.swap(true, Ordering::AcqRel) {
             crate::tray::wake()
         }
+    }
+
+    pub fn export_playlist_m3u(&self, title: String, content: String) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = (|| -> Result<std::path::PathBuf, String> {
+                let folder = offline::default_download_dir();
+                std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+                let safe: String = title
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '-' })
+                    .collect();
+                let stem = safe.trim();
+                let name = if stem.is_empty() { "Mystify-Playlist" } else { stem };
+                let path = folder.join(format!("{name}.m3u8"));
+                std::fs::write(&path, content).map_err(|e| e.to_string())?;
+                Ok(path)
+            })();
+            j.send(Event::M3uExported(result.map_err(|error| {
+                eprintln!("m3u export: {error}");
+                tr("Couldn't export playlist M3U8. Check disk space and permissions.")
+            })));
+        });
     }
     /// Reports a connectivity state change to the UI, deduplicating repeated states.
     pub fn report_connectivity(&self, online: bool) {
