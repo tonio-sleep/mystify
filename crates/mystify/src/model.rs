@@ -21,6 +21,8 @@ pub enum Route {
     Listening,
     /// Quick discover.
     Discover,
+    /// AI Playlist Studio (OrcaRouter / OpenAI-compatible + Last.fm).
+    AiPlaylist,
     Settings,
     /// Extensions gallery (`""`) or a single extension's detail page (`"<file>"`).
     Extensions(String),
@@ -48,7 +50,7 @@ impl Route {
     }
     /// Whether it shows a [`Page`] that has to be loaded. The others draw what the app knows.
     pub fn loads(&self) -> bool {
-        !matches!(self, Self::Settings | Self::Listening | Self::Discover | Self::Extensions(_) | Self::LikedBy(_))
+        !matches!(self, Self::Settings | Self::Listening | Self::Discover | Self::AiPlaylist | Self::Extensions(_) | Self::LikedBy(_))
     }
     pub fn uri(&self) -> &str {
         match self {
@@ -90,6 +92,7 @@ impl Route {
             Self::Files => "Files",
             Self::Listening => "Listening",
             Self::Discover => "Discover",
+            Self::AiPlaylist => "AiPlaylist",
             Self::Settings => "Settings",
             Self::Extensions(_) => "Extensions",
             Self::Profile => "Profile",
@@ -1156,6 +1159,9 @@ pub struct Extras {
     /// Minutes of inactivity while playing before auto-entering Full-Screen Mode (`0` = Off).
     #[serde(default)]
     pub idle_fullscreen_mins: u8,
+    /// AI Playlist Studio preferences (OrcaRouter / OpenAI-compatible gateway + Last.fm username).
+    #[serde(default)]
+    pub ai_playlist: ai_playlist::AiPlaylistPrefs,
     pub eq_saved: Vec<(String, equalizer::Curve)>,
     pub eq_devices: HashMap<String, equalizer::Profile>,
     pub eq_name: Option<String>,
@@ -1486,6 +1492,7 @@ pub struct View {
     pub focus: focus::FocusState,
     pub np_export: now_playing_file::NowPlayingExporter,
     pub palette: palette::PaletteState,
+    pub ai: ai_playlist::AiPlaylistState,
     #[cfg(all(test, feature = "lab"))]
     pub test_interface: Option<std::path::PathBuf>,
     pub card_seq: u64,

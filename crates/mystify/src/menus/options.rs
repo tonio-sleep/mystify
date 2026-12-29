@@ -92,6 +92,11 @@ impl Desk {
                         }),
                     ))
                 }
+                list.push(Entry::new(
+                    Icon::Sparkles,
+                    tr("AI Playlist Studio"),
+                    Do::Open(Route::AiPlaylist),
+                ));
             }
             Song(t, src) => return self.song_options(t, src.as_ref(), ctx),
             Artist { uri, name } => return self.artist_options(uri, name, ctx),

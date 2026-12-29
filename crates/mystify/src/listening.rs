@@ -360,6 +360,27 @@ impl Listening {
     fn recent(&self) -> Vec<String> {
         self.plays.iter().rev().take(500).map(|p| p.uri.clone()).collect()
     }
+
+    /// Returns recent non-skipped `(title, artist_names)` pairs for AI playlist taste context.
+    pub(crate) fn recent_taste_pairs(&self, limit: usize) -> Vec<(String, String)> {
+        self.plays
+            .iter()
+            .rev()
+            .filter(|p| !p.skipped && !p.title.is_empty())
+            .take(limit)
+            .map(|p| {
+                let artists = p
+                    .artists
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (p.title.clone(), artists)
+            })
+            .filter(|(_, a)| !a.is_empty())
+            .collect()
+    }
 }
 
 impl Drop for Listening {

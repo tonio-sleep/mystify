@@ -116,12 +116,13 @@ Drag single songs or multi-selections onto sidebar playlists, **Liked Songs**, o
 | `E` | Equalizer & Pitch Shifter | `B` / `Shift+B` | Save or jump track bookmark |
 | `[` / `]` / `\` | Lower / raise / reset pitch | `V` | Cycle Full-Screen visualizer style |
 | `Ctrl+Shift+P` | Command Palette (fuzzy launcher) | `Alt+P` | Start / pause Focus timer |
-| `Alt+Z` | Minimal View (calm layout) | | |
+| `Ctrl+Shift+A` | AI Playlist Studio (OrcaRouter + Last.fm) | `Alt+Z` | Minimal View (calm layout) |
 
 ---
 
 ## Added Features
 
+- **AI Playlist Studio (OrcaRouter + Last.fm · `Ctrl+Shift+A`):** Interactive AI playlist maker powered by **OrcaRouter** (`https://api.orcarouter.ai/v1`), OpenRouter, OpenAI, or any custom OpenAI-compatible router. Describe the music you want, optionally sync your **Last.fm** profile (top/recent/loved tracks + similar-artist graph) and local Mystify listening history, answer tailored clarifying questions with clickable chips, refine the draft over multi-turn chat, preview/reorder tracks matched live against Spotify's catalog, and create the playlist directly in your Spotify account with one click (API keys stay locally in a private `ai_secrets.json` file).
 - **Minimal View (Calm, Distraction-Free Layout · `Alt+Z`):** One toggle in **Settings → Appearance** (or `Alt+Z` / Command Palette) transforms Mystify into a quiet, spacious listening view — centering content at a comfortable reading width, auto-hiding the sidebar on hover, trimming extra top-bar buttons, hiding algorithmic recommendation clutter on Home, simplifying track lists and the bottom player bar (no bitrate/BPM micro-badges), softening page tints, and pausing background/Canvas motion — all non-destructively.
 - **Real-Time Pitch & Musical Key Shifter:** Shift audio in real time (`−12` to `+12` semitones) with a dual-tap cubic Hann-windowed granular shifter, interactive 12-key chromatic piano strip with Camelot notation (`1A–12A` / `1B–12B`), **This song** vs **All tracks** scope toggle, and quick keyboard controls (`[`, `]`, `\`).
 - **Procedural Ambient Soundscape Mixer & Headphone Crossfeed:** Synthesize stereo **Rain**, **Brown Noise**, **Pink Noise**, and **Vinyl Crackle** directly on the audio thread underneath your music, toggle BS2B-style **Headphone Crossfeed**, or apply one-click **Vibe Modes** (*Lo-Fi Rain*, *Slowed + Reverb*, *Nightcore*, *Deep Focus*, *Clean*).

@@ -215,6 +215,7 @@ impl Desk {
             PaletteItem { category: "Navigate", title: tr("Go to Listening history & stats").into(), shortcut: "Ctrl H", icon: Icon::Clock, action: PaletteAction::Go(Route::Listening) },
             PaletteItem { category: "Navigate", title: tr("Go to Local Files").into(), shortcut: "", icon: Icon::Folder, action: PaletteAction::Go(Route::Files) },
             PaletteItem { category: "Navigate", title: tr("Go to Quick discover").into(), shortcut: "", icon: Icon::Music, action: PaletteAction::Go(Route::Discover) },
+            PaletteItem { category: "Navigate", title: tr("Open AI Playlist Studio (OrcaRouter + Last.fm)").into(), shortcut: "Ctrl Shift A", icon: Icon::Sparkles, action: PaletteAction::Go(Route::AiPlaylist) },
             PaletteItem { category: "Navigate", title: tr("Go to Settings").into(), shortcut: "", icon: Icon::Gear, action: PaletteAction::Go(Route::Settings) },
             PaletteItem { category: "Panel", title: tr("Toggle Lyrics panel").into(), shortcut: "L", icon: Icon::Lyrics, action: PaletteAction::TogglePane(Pane::Lyrics) },
             PaletteItem { category: "Panel", title: tr("Toggle Queue panel").into(), shortcut: "Q", icon: Icon::MusicQueue, action: PaletteAction::TogglePane(Pane::Queue) },

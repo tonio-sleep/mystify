@@ -155,6 +155,12 @@ impl Desk {
                 ctx.request_repaint();
             }
             Event::Connectivity(online) => self.set_connectivity(ctx, online),
+            Event::AiModelsFetched(res) => self.on_ai_models_fetched(ctx, res),
+            Event::AiLastFmLoaded(res) => self.on_ai_lastfm_loaded(ctx, res),
+            Event::AiInterviewReady(id, res) => self.on_ai_interview_ready(ctx, id, res),
+            Event::AiMatchProgress(id, done, total) => self.on_ai_match_progress(ctx, id, done, total),
+            Event::AiDraftReady(id, res) => self.on_ai_draft_ready(ctx, id, res),
+            Event::AiPlaylistSaved(id, res) => self.on_ai_playlist_saved(ctx, id, res),
         }
     }
 

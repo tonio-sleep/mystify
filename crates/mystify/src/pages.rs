@@ -202,6 +202,7 @@ impl Desk {
             (Route::Settings, _) => self.settings(ui),
             (Route::Listening, _) => self.listening_page(ui),
             (Route::Discover, _) => self.discover_page(ui),
+            (Route::AiPlaylist, _) => self.ai_playlist_page(ui),
             (Route::LikedBy(artist), _) => self.artist_liked_songs(ui, artist),
             (Route::Extensions(file), _) => self.extensions_page(ui, file),
             (Route::Home(id), _) => self.home(ui, route, id, p),
@@ -230,6 +231,9 @@ impl Desk {
         };
         if *route == Route::Settings {
             return ui.with_max_width(TEXT, draw);
+        }
+        if *route == Route::AiPlaylist {
+            return ui.with_max_width(960., draw);
         }
         if minimal {
             return ui.with_max_width(1040., draw);

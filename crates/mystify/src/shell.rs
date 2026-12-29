@@ -200,6 +200,18 @@ impl Desk {
                 return;
             }
         }
+        {
+            let before = ctx.input.keys.len();
+            ctx.input.keys.retain(|(key, m)| {
+                !(matches!(key, Key::Char('a') | Key::Char('A')) && m.command && m.shift)
+            });
+            if ctx.input.keys.len() != before {
+                self.v.expanded = false;
+                self.v.fullscreen = false;
+                self.go(Route::AiPlaylist);
+                return;
+            }
+        }
         if self.v.palette.open {
             return;
         }

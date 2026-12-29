@@ -749,7 +749,7 @@ impl Desk {
         if matches!(r, Route::LikedBy(_)) {
             return self.reload(Route::item(LIKED));
         }
-        if matches!(r, Route::Listening | Route::Discover) { return; }
+        if matches!(r, Route::Listening | Route::Discover | Route::AiPlaylist) { return; }
         if matches!(r, Route::Extensions(_)) {
             self.extensions.scanned = None;
             return;

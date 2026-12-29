@@ -3,7 +3,7 @@ use super::*;
 use std::cell::Cell;
 use menus::Menu;
 
-const SHORTCUTS: [(&str, &str); 27] = [
+const SHORTCUTS: [(&str, &str); 28] = [
     ("Space", "Play or pause"),
     ("Ctrl ← →", "Previous or next"),
     ("Shift ← →", "5 seconds back or ahead"),
@@ -13,6 +13,7 @@ const SHORTCUTS: [(&str, &str); 27] = [
     ("M", "Mute"),
     ("Ctrl K", "Search"),
     ("Ctrl Shift P", "Command Palette"),
+    ("Ctrl Shift A", "AI Playlist Studio"),
     ("Ctrl J", "Jump to current song"),
     ("Ctrl H", "Listening history"),
     ("Ctrl Z", "Undo removal or playback change"),
@@ -501,6 +502,14 @@ impl Desk {
                         }
                     });
                 }
+                let ai_b = this.setting(ui, tr("AI Playlist Studio (OrcaRouter & Last.fm)"));
+                if pill(ui, "open-ai-studio", ai_b, tr("Open Studio"), Some(Icon::Sparkles), true) {
+                    this.go(Route::AiPlaylist);
+                }
+                setting_hint(
+                    ui,
+                    tr("Build playlists with OrcaRouter, OpenRouter, or any OpenAI-compatible key + optional Last.fm taste profile (Ctrl+Shift+A)."),
+                );
             },
         );
     }

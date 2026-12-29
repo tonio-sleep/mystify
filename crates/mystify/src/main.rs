@@ -28,6 +28,7 @@ mod hotkeys;
 mod i18n;
 mod instance;
 mod now_playing_file;
+mod ai_playlist;
 mod palette;
 #[cfg(feature = "lab")]
 mod lab;
