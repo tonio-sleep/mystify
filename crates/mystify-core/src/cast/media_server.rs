@@ -3,6 +3,9 @@
 //! Only explicitly registered media items (and optional artwork) are reachable,
 //! under `/<session_token>/<item_key><ext>`, with HTTP `Range` (206) support.
 
+mod mp3;
+
+use mp3::Transcoded;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::HashMap;
 use std::fs::File;
@@ -15,9 +18,32 @@ use std::time::Duration;
 
 const MAX_CONCURRENT_CLIENTS: usize = 16;
 const MAX_HEADER_BYTES: usize = 8 * 1024;
+pub(super) const MP3_MIME: &str = "audio/mpeg";
+
+/// The DIDL resource and HTTP responses describe the same seekable MP3.
+#[derive(Clone, Copy, Debug)]
+pub struct DlnaMp3 {
+    pub size: u64,
+    pub duration_ms: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub transcoded: bool,
+}
+
+impl DlnaMp3 {
+    pub(super) fn features(&self) -> &'static str {
+        // Byte seeking, streaming and background transfer, DLNA 1.5.
+        if self.transcoded {
+            "DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01500000000000000000000000000000"
+        } else {
+            "DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000"
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum MediaEntry {
+    Mp3(Arc<Transcoded>),
     FileSlice {
         path: PathBuf,
         start: u64,
@@ -31,17 +57,68 @@ pub enum MediaEntry {
 }
 
 impl MediaEntry {
-    fn len(&self) -> u64 {
+    pub fn mp3(decoder: mystify_audio::StreamDecoder) -> Result<Self, String> {
+        Ok(Self::Mp3(Arc::new(Transcoded::new(decoder)?)))
+    }
+
+    pub(super) fn len(&self) -> Option<u64> {
         match self {
-            Self::FileSlice { len, .. } => *len,
-            Self::Bytes { data, .. } => data.len() as u64,
+            Self::Mp3(mp3) => mp3.len(),
+            Self::FileSlice { len, .. } => Some(*len),
+            Self::Bytes { data, .. } => Some(data.len() as u64),
         }
     }
 
     fn mime(&self) -> &str {
         match self {
+            Self::Mp3(_) => MP3_MIME,
             Self::FileSlice { mime, .. } | Self::Bytes { mime, .. } => mime,
         }
+    }
+
+    /// A growing Vorbis stream has no final granule yet. Start ordinary
+    /// playback immediately. Only bounded probes need bytes before headers.
+    fn response_range<'a>(&self, method: &str, range: Option<&'a str>) -> std::io::Result<Option<&'a str>> {
+        if let Self::Mp3(mp3) = self {
+            if let Some(error) = mp3.error() {
+                return Err(std::io::Error::other(error));
+            }
+            if mp3.len().is_none() {
+                if method == "HEAD" {
+                    return Ok(None);
+                }
+                if let Some((_, end)) = range.and_then(|r| parse_range(r, u64::MAX)) {
+                    if !mp3.probe(end + 1)? {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(range)
+    }
+
+    fn cancel(&self) {
+        if let Self::Mp3(mp3) = self {
+            mp3.cancel();
+        }
+    }
+
+    /// A skipped track must stop the blocking encoder while preparing a TV URL.
+    pub(super) async fn sized_mp3(&self, duration_ms: u64) -> Result<DlnaMp3, String> {
+        let Self::Mp3(mp3) = self else { return Err("expected MP3 encoder".into()) };
+        struct CancelOnDrop<'a>(Option<&'a Transcoded>);
+        impl Drop for CancelOnDrop<'_> {
+            fn drop(&mut self) {
+                if let Some(mp3) = self.0 { mp3.cancel(); }
+            }
+        }
+        let mut cancel = CancelOnDrop(Some(mp3));
+        let encoder = mp3.clone();
+        let (size, sample_rate, channels) = tokio::task::spawn_blocking(move || encoder.prepare_sized())
+            .await.map_err(|e| format!("prepare TV audio: {e}"))?
+            .map_err(|e| format!("prepare TV audio: {e}"))?;
+        cancel.0 = None;
+        Ok(DlnaMp3 { size, duration_ms, sample_rate, channels, transcoded: true })
     }
 
     /// Wraps a local audio file on disk as-is.
@@ -65,9 +142,15 @@ impl MediaEntry {
     }
 }
 
+#[derive(Clone)]
+struct Resource {
+    entry: MediaEntry,
+    dlna: Option<DlnaMp3>,
+}
+
 struct ServerState {
     token: String,
-    items: Mutex<HashMap<String, MediaEntry>>,
+    items: Mutex<HashMap<String, Resource>>,
     hits: AtomicU64,
     active_clients: AtomicUsize,
     stop: AtomicBool,
@@ -116,6 +199,20 @@ impl MediaServer {
 
     /// Registers an item and returns its `(key, url)` reachable from `local_ip`.
     pub fn register(&self, entry: MediaEntry, ext: &str, local_ip: Ipv4Addr) -> (String, String) {
+        self.register_resource(entry, ext, local_ip, None)
+    }
+
+    pub(super) fn register_resource(
+        &self,
+        entry: MediaEntry,
+        ext: &str,
+        local_ip: Ipv4Addr,
+        dlna: Option<DlnaMp3>,
+    ) -> (String, String) {
+        if let Some(mp3) = dlna {
+            debug_assert_eq!(Some(mp3.size), entry.len());
+            debug_assert_eq!(entry.mime(), MP3_MIME);
+        }
         let ext = if ext.is_empty() || ext.starts_with('.') {
             ext.to_string()
         } else {
@@ -126,31 +223,38 @@ impl MediaServer {
             .items
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone(), entry);
+            .insert(key.clone(), Resource { entry, dlna });
         let url = format!("http://{}:{}/{}/{}", local_ip, self.port, self.state.token, key);
         (key, url)
     }
 
     pub fn unregister(&self, key: &str) {
-        self.state
-            .items
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+        let mut items = self.state.items.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(resource) = items.remove(key) {
+            resource.entry.cancel();
+        }
     }
 
     pub fn clear(&self) {
-        self.state
-            .items
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let mut items = self.state.items.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, resource) in items.drain() {
+            resource.entry.cancel();
+        }
+    }
+
+    pub(super) fn error(&self, key: &str) -> Option<String> {
+        let items = self.state.items.lock().unwrap_or_else(|e| e.into_inner());
+        match &items.get(key)?.entry {
+            MediaEntry::Mp3(mp3) => mp3.error(),
+            _ => None,
+        }
     }
 }
 
 impl Drop for MediaServer {
     fn drop(&mut self) {
         self.state.stop.store(true, Ordering::Release);
+        self.clear();
         // Unblock listener.accept() immediately.
         let _ = TcpStream::connect_timeout(
             &SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)),
@@ -174,7 +278,9 @@ pub fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
     if total == 0 {
         return None;
     }
-    let spec = header.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (unit, ranges) = header.trim().split_once('=')?;
+    if !unit.trim().eq_ignore_ascii_case("bytes") { return None; }
+    let spec = ranges.split(',').next()?.trim();
     let (a, b) = spec.split_once('-')?;
     if a.is_empty() {
         let suffix: u64 = b.parse().ok()?;
@@ -233,7 +339,14 @@ fn accept_loop(listener: TcpListener, state: Arc<ServerState>) {
     }
 }
 
-fn read_bounded_headers(reader: &mut BufReader<TcpStream>) -> Result<(String, Option<String>), ()> {
+struct Request {
+    line: String,
+    range: Option<String>,
+    background: bool,
+    media_info: bool,
+}
+
+fn read_bounded_headers(reader: &mut BufReader<TcpStream>) -> Result<Request, ()> {
     let mut request_line = String::new();
     let mut total_bytes = 0usize;
     let mut read_capped = |r: &mut BufReader<TcpStream>, dst: &mut String| -> Result<usize, ()> {
@@ -255,6 +368,8 @@ fn read_bounded_headers(reader: &mut BufReader<TcpStream>) -> Result<(String, Op
         return Err(());
     }
     let mut range_header = None;
+    let mut background = false;
+    let mut media_info = false;
     let mut line = String::new();
     for _ in 0..64 {
         let n = read_capped(reader, &mut line)?;
@@ -268,10 +383,14 @@ fn read_bounded_headers(reader: &mut BufReader<TcpStream>) -> Result<(String, Op
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.trim().eq_ignore_ascii_case("range") {
                 range_header = Some(v.trim().to_string());
+            } else if k.trim().eq_ignore_ascii_case("transferMode.dlna.org") {
+                background = v.trim().eq_ignore_ascii_case("Background");
+            } else if k.trim().eq_ignore_ascii_case("getMediaInfo.sec") {
+                media_info = v.trim() == "1";
             }
         }
     }
-    Ok((request_line, range_header))
+    Ok(Request { line: request_line, range: range_header, background, media_info })
 }
 
 fn handle_client(mut stream: TcpStream, state: &ServerState) {
@@ -283,7 +402,7 @@ fn handle_client(mut stream: TcpStream, state: &ServerState) {
         Err(_) => return,
     });
 
-    let Ok((request_line, range_header)) = read_bounded_headers(&mut reader) else {
+    let Ok(Request { line: request_line, range: range_header, background, media_info }) = read_bounded_headers(&mut reader) else {
         let _ = write!(
             stream,
             "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"
@@ -293,6 +412,7 @@ fn handle_client(mut stream: TcpStream, state: &ServerState) {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("");
+    let http10 = parts.next() == Some("HTTP/1.0");
     let path = raw_target.split('?').next().unwrap_or("");
 
     let cors = "Access-Control-Allow-Origin: *\r\n\
@@ -325,55 +445,81 @@ fn handle_client(mut stream: TcpStream, state: &ServerState) {
         .unwrap_or_else(|e| e.into_inner())
         .get(key)
         .cloned();
-    let Some(entry) = entry else {
+    let Some(Resource { entry, dlna }) = entry else {
         let _ = write!(stream, "HTTP/1.1 404 Not Found\r\n{cors}Connection: close\r\n\r\n");
         return;
     };
 
+    // Only GET uses Range. In particular, a HEAD probe needs the whole file size.
+    let requested = if method == "HEAD" { None } else { range_header.as_deref() };
+    let Ok(range) = entry.response_range(method, requested) else {
+        let _ = write!(stream, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n");
+        return;
+    };
     let total = entry.len();
-    let (status, start, end) = match range_header.as_deref() {
-        Some(rh) => match parse_range(rh, total) {
-            Some((s, e)) => ("206 Partial Content", s, e),
-            None => {
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 416 Range Not Satisfiable\r\n{cors}Content-Range: bytes */{total}\r\nConnection: close\r\n\r\n"
-                );
-                return;
-            }
-        },
-        None => ("200 OK", 0, total.saturating_sub(1)),
-    };
-
-    let content_len = if total == 0 { 0 } else { end - start + 1 };
-    let range_line = if status.starts_with("206") {
-        format!("Content-Range: bytes {start}-{end}/{total}\r\n")
+    let (status, start, length, range_line) = if let Some(rh) = range {
+        let Some((start, end)) = parse_range(rh, total.unwrap_or(u64::MAX)) else {
+            let unsatisfied = total.map(|n| format!("Content-Range: bytes */{n}\r\n")).unwrap_or_default();
+            let _ = write!(stream, "HTTP/1.1 416 Range Not Satisfiable\r\n{cors}{unsatisfied}Connection: close\r\n\r\n");
+            return;
+        };
+        let size = total.map_or_else(|| "*".into(), |n| n.to_string());
+        ("206 Partial Content", start, Some(end - start + 1),
+            format!("Content-Range: bytes {start}-{end}/{size}\r\n"))
     } else {
-        String::new()
+        ("200 OK", 0, total, String::new())
+    };
+    // Close-delimit when the count is unknown. Never substitute a duration
+    // estimate or the size of the original file for the encoded length.
+    let length_line = length.map(|n| format!("Content-Length: {n}\r\n")).unwrap_or_default();
+
+    let dlna_lines = match &dlna {
+        Some(profile) => {
+            let mode = if background { "Background" } else { "Streaming" };
+            let mut headers = format!(
+                "contentFeatures.dlna.org: {}\r\ntransferMode.dlna.org: {mode}\r\n",
+                profile.features()
+            );
+            if media_info && profile.duration_ms != 0 {
+                headers.push_str(&format!("MediaInfo.sec: SEC_Duration={};\r\n", profile.duration_ms));
+            }
+            headers
+        }
+        None => String::new(),
     };
 
+    let version = if http10 && dlna.is_some() { "HTTP/1.0" } else { "HTTP/1.1" };
     let header = format!(
-        "HTTP/1.1 {status}\r\n\
+        "{version} {status}\r\n\
          {cors}\
          Content-Type: {}\r\n\
          Accept-Ranges: bytes\r\n\
-         Content-Length: {content_len}\r\n\
+         {length_line}\
          {range_line}\
+         {dlna_lines}\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n",
         entry.mime()
     );
+    if matches!(entry, MediaEntry::Mp3(_)) {
+        // Send the first short frame without waiting for an ACK of the headers.
+        let _ = stream.set_nodelay(true);
+    }
     if stream.write_all(header.as_bytes()).is_err() {
         return;
     }
-    if method == "HEAD" || content_len == 0 {
+    if method == "HEAD" || length == Some(0) {
         return;
     }
     state.hits.fetch_add(1, Ordering::Relaxed);
 
+    let content_len = length.unwrap_or(u64::MAX);
     match entry {
+        MediaEntry::Mp3(mp3) => {
+            let _ = mp3.write_range(start, content_len, &mut stream);
+        }
         MediaEntry::Bytes { data, .. } => {
-            let _ = stream.write_all(&data[start as usize..=(end as usize)]);
+            let _ = stream.write_all(&data[start as usize..(start + content_len) as usize]);
         }
         MediaEntry::FileSlice { path, start: base, .. } => {
             let _ = stream_file_range(&path, base + start, content_len, &mut stream);
@@ -396,6 +542,9 @@ fn stream_file_range(path: &Path, offset: u64, mut remaining: u64, out: &mut Tcp
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod mp3_tests;
 
 #[cfg(test)]
 mod tests {

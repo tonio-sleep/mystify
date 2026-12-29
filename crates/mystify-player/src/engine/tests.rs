@@ -44,6 +44,83 @@ fn artist_track(id: &str, artist: &str) -> Track {
     t
 }
 
+fn casting_album() -> Engine {
+    let (mut e, _tx) = blends::engine();
+    e.queue.set_context("Album".into(), "album".into(), vec![track("A"), track("B"), track("C")], 0);
+    e.apply_meta_command(PlayerCommand::SetCastOutput(true));
+    e.start_pending(track("A"));
+    e
+}
+
+#[test]
+fn cast_finished_uses_the_queue_then_the_album_without_starting_pc_audio() {
+    let mut e = casting_album();
+    e.queue.play_next(track("Q"));
+    for (index, title) in ["Q", "B", "C"].iter().enumerate() {
+        let generation = e.state.playback_generation;
+        assert!(e.apply_meta_command(PlayerCommand::CastFinished { generation }));
+        assert!(!e.apply_meta_command(PlayerCommand::CastFinished { generation }));
+        let published = e.shared.lock().unwrap().clone();
+        assert_eq!(published.now_playing.as_ref().unwrap().title, *title);
+        assert_eq!(published.finished_serial, index as u64 + 1);
+        assert_eq!(published.skip_serial, 0);
+        assert_eq!(published.position_ms, 0);
+        assert!(published.paused && !published.playing && !published.audio_loading);
+        assert!(e.pending.is_none() && e.player.is_none());
+    }
+    // This local context has no autoplay continuation.
+    let generation = e.state.playback_generation;
+    assert!(e.cast_finished(generation));
+    assert_eq!(e.state.playback_generation, generation);
+    assert!(e.state.paused && e.pending.is_none());
+}
+
+#[test]
+fn cast_finished_honors_shuffle_repeat_and_auto_advance() {
+    let mut e = casting_album();
+    e.queue.set_shuffle(true);
+    let order = e.queue.upcoming(2);
+    assert_eq!(order.len(), 2);
+    for item in order {
+        assert!(e.cast_finished(e.state.playback_generation));
+        assert_eq!(e.state.now_playing.as_ref().unwrap().uri, item.track.uri);
+    }
+    let mut e = casting_album();
+    e.queue.repeat = RepeatMode::Context;
+    for title in ["B", "C", "A"] {
+        assert!(e.cast_finished(e.state.playback_generation));
+        assert_eq!(e.state.now_playing.as_ref().unwrap().title, title);
+    }
+    e.queue.play_next(track("Q"));
+    e.queue.repeat = RepeatMode::Track;
+    let previous = e.state.playback_generation;
+    assert!(e.cast_finished(previous));
+    assert_ne!(e.state.playback_generation, previous);
+    assert_eq!(e.state.now_playing.as_ref().unwrap().title, "A");
+    assert_eq!(e.queue.up_next.len(), 1);
+    e.queue.auto_advance = false;
+    let previous = e.state.playback_generation;
+    assert!(e.cast_finished(previous));
+    assert_eq!(e.state.playback_generation, previous);
+    e.queue.auto_advance = true;
+    e.queue.repeat = RepeatMode::Off;
+    e.sleep_at_end = true;
+    assert!(e.cast_finished(previous));
+    assert_eq!(e.state.playback_generation, previous);
+    assert_eq!(e.queue.up_next.len(), 1);
+    assert!(!e.sleep_at_end);
+}
+
+#[test]
+fn cast_finished_never_overrides_a_manual_next_in_flight() {
+    let mut e = casting_album();
+    let generation = e.state.playback_generation;
+    assert!(e.apply_meta_command(PlayerCommand::Next));
+    assert!(!e.cast_finished(generation));
+    assert_eq!(e.pending.as_ref().unwrap().title, "B");
+    assert_eq!(e.state.finished_serial, 0);
+}
+
 #[test]
 fn blocked_artists_are_skipped_everywhere() {
     let mut q = QueueModel::new();

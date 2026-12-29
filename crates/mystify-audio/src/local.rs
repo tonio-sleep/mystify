@@ -231,6 +231,42 @@ impl StreamDecoder {
         self.rate
     }
 
+    pub fn channel_count(&self) -> usize {
+        self.channels
+    }
+
+    /// Check the decoded track, since a file extension is only a hint.
+    pub fn is_mp3(&self) -> bool {
+        self.decoder.codec_params().codec == symphonia::core::codecs::CODEC_TYPE_MP3
+    }
+
+    /// A count in sample frames from the start of the track. Raw AAC and MP3
+    /// readers can estimate a duration from the bitrate, which is unsuitable
+    /// for an HTTP Content-Length.
+    pub(crate) fn exact_frames(&self) -> Option<u64> {
+        use symphonia::core::codecs::*;
+        let params = self.decoder.codec_params();
+        if !matches!(
+            params.codec,
+            CODEC_TYPE_FLAC
+                | CODEC_TYPE_VORBIS
+                | CODEC_TYPE_PCM_S16LE
+                | CODEC_TYPE_PCM_S24LE
+                | CODEC_TYPE_PCM_S32LE
+                | CODEC_TYPE_PCM_U8
+                | CODEC_TYPE_PCM_F32LE
+                | CODEC_TYPE_PCM_F64LE
+        ) || self.packet_ts != self.start_ts
+            || self.skip != 0
+        {
+            return None;
+        }
+        let time = params.time_base?;
+        params
+            .n_frames
+            .filter(|&n| n != 0 && time.numer == 1 && time.denom == self.rate)
+    }
+
     pub(crate) fn open(source: Box<dyn MediaSource>, ext: &str) -> Result<Self, String> {
         Self::probe(MediaSourceStream::new(source, Default::default()), ext)
     }

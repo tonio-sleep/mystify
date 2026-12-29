@@ -1,7 +1,33 @@
-//! Google Cast devices in the list of devices.
+//! Google Cast and DLNA in the list of devices.
 use super::*;
 use crate::connect::{ClusterView, ConnectState, DeviceKind, DeviceView};
 use mystify_core::cast::Speaker;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an isolated MYSTIFY_FIXTURE and a GPU"]
+async fn dlna_does_not_require_spotify_connect() {
+    let mut w = Walk::new(NORMAL).await;
+    let tv = upnp_cast::test_tv();
+    w.desk().v.casting.upnp.devices.push(tv.clone());
+    for skin in [Skin::Glass, Skin::Spotify] {
+        w.app.0.set_skin(&mut w.host.ctx, skin);
+        for state in ["off", "waiting", "ready", "offline"] {
+            w.desk().v.offline = state == "offline";
+            w.desk().extra.no_connect = state == "off";
+            w.desk().v.connect = ConnectState {
+                local_id: "pc".into(), enabled: state != "off", connected: state == "ready",
+                cluster: (state == "ready").then(ClusterView::default), ..Default::default()
+            };
+            w.desk().v.pane = Pane::Connect;
+            w.wait().await;
+            let point = w.find(&tv.name).unwrap_or_else(|| panic!("missing TV in {skin:?} ({state})"));
+            w.at(point);
+            w.frames(2);
+            assert_eq!(w.host.ctx.cursor, rust_glass::context::Cursor::Pointer);
+            w.save(&format!("dlna-{skin:?}-{state}"));
+        }
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MYSTIFY_FIXTURE and a GPU"]

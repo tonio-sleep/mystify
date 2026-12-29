@@ -1,5 +1,6 @@
 //! Bounded XML helpers and DIDL-Lite metadata generation for DLNA / UPnP and Sonos.
 
+use crate::cast::media_server::DlnaMp3;
 use std::net::Ipv4Addr;
 
 /// Rejects anything that is not plain `http://` on a private IPv4 LAN address
@@ -89,6 +90,8 @@ pub struct TrackMeta {
     pub media_url: String,
     pub mime: String,
     pub duration_secs: Option<u64>,
+    /// Exact properties of the MP3 resource for a legacy DLNA receiver.
+    pub dlna_mp3: Option<DlnaMp3>,
 }
 
 /// Builds a DIDL-Lite XML fragment for `SetAVTransportURI` / `AddURIToQueue`.
@@ -98,14 +101,33 @@ pub struct TrackMeta {
 /// `RINCON_AssociatedZPUDN` descriptor so the Sonos app renders track info & cover art.
 pub fn build_didl(item: &TrackMeta, sonos_queue_id: Option<u64>) -> String {
     let sonos = sonos_queue_id.is_some();
+    let mp3 = item.dlna_mp3.as_ref().filter(|_| !sonos);
     let item_id = match sonos_queue_id {
         Some(n) => n.to_string(),
+        None if mp3.is_some() => "1".into(),
         None => item.id.clone(),
     };
-    let duration_attr = match (sonos, item.duration_secs.filter(|&d| d >= 1)) {
-        (true, Some(secs)) => format!(r#" duration="{}""#, format_timestamp(secs)),
-        _ => String::new(),
-    };
+    let duration = item.duration_secs.filter(|&d| d >= 1);
+    let mut attrs = String::new();
+    if let Some(audio) = mp3 {
+        attrs = format!(
+            r#" size="{}" sampleFrequency="{}" nrAudioChannels="{}""#,
+            audio.size, audio.sample_rate, audio.channels
+        );
+        if audio.transcoded {
+            // UPnP resource bitrate is in bytes per second.
+            attrs.push_str(r#" bitrate="24000""#);
+        }
+        if audio.duration_ms != 0 {
+            let secs = audio.duration_ms / 1000;
+            attrs.push_str(&format!(
+                r#" duration="{}:{:02}:{:02}.{:03}""#,
+                secs / 3600, (secs / 60) % 60, secs % 60, audio.duration_ms % 1000
+            ));
+        }
+    } else if let Some(secs) = duration.filter(|_| sonos) {
+        attrs = format!(r#" duration="{}""#, format_timestamp(secs));
+    }
 
     let mut xml = String::with_capacity(512);
     xml.push_str(
@@ -116,7 +138,7 @@ pub fn build_didl(item: &TrackMeta, sonos_queue_id: Option<u64>) -> String {
         escape_xml(&item_id)
     ));
     xml.push_str(&format!("<dc:title>{}</dc:title>", escape_xml(&item.title)));
-    if sonos {
+    if sonos || mp3.is_some() {
         xml.push_str(&format!(
             "<dc:creator>{}</dc:creator>",
             escape_xml(&item.artist)
@@ -131,16 +153,17 @@ pub fn build_didl(item: &TrackMeta, sonos_queue_id: Option<u64>) -> String {
         "<upnp:album>{}</upnp:album>",
         escape_xml(&item.album)
     ));
-    if let Some(art) = item.artwork_url.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(art) = item.artwork_url.as_deref().filter(|s| mp3.is_none() && !s.is_empty()) {
         xml.push_str(&format!(
             "<upnp:albumArtURI>{}</upnp:albumArtURI>",
             escape_xml(art)
         ));
     }
     xml.push_str(&format!(
-        r#"<res protocolInfo="http-get:*:{}:*"{}>{}</res>"#,
+        r#"<res protocolInfo="http-get:*:{}:{}"{}>{}</res>"#,
         escape_xml(&item.mime),
-        duration_attr,
+        mp3.map_or("*", DlnaMp3::features),
+        attrs,
         escape_xml(&item.media_url)
     ));
     if sonos {
@@ -190,6 +213,7 @@ mod tests {
             media_url: "http://192.168.1.10:3422/media/tok/key.flac".into(),
             mime: "audio/flac".into(),
             duration_secs: Some(325),
+            dlna_mp3: None,
         };
         let xml = build_didl(&meta, Some(7));
         assert!(xml.contains(r#"id="7""#));
@@ -198,6 +222,62 @@ mod tests {
         assert!(xml.contains("<upnp:albumArtURI>https://i.scdn.co/image/abc</upnp:albumArtURI>"));
         assert!(xml.contains(r#"duration="00:05:25""#));
         assert!(xml.contains("RINCON_AssociatedZPUDN"));
+    }
+
+    #[test]
+    fn samsung_didl_describes_the_served_mp3_without_external_art() {
+        let audio = DlnaMp3 {
+            size: 5_160_384,
+            duration_ms: 215_000,
+            sample_rate: 44_100,
+            channels: 2,
+            transcoded: true,
+        };
+        let mut meta = TrackMeta {
+            id: "spotify:track:123".into(),
+            title: "A & B".into(),
+            artist: "C < D".into(),
+            album: "Example".into(),
+            artwork_url: Some("https://example.invalid/art.jpg".into()),
+            media_url: "http://192.168.1.10:3422/tok/key.mp3".into(),
+            mime: "audio/mpeg".into(),
+            duration_secs: Some(215),
+            dlna_mp3: Some(audio),
+        };
+        let xml = build_didl(&meta, None);
+        assert!(xml.contains(r#"<item id="1" parentID="0""#));
+        assert!(xml.contains("<dc:creator>C &lt; D</dc:creator>"));
+        assert!(xml.contains(&format!(
+            r#"protocolInfo="http-get:*:audio/mpeg:{}""#,
+            audio.features()
+        )));
+        assert!(xml.contains(r#"duration="0:03:35.000""#));
+        assert!(xml.contains(r#"size="5160384""#));
+        assert!(xml.contains(r#"sampleFrequency="44100""#));
+        assert!(xml.contains(r#"nrAudioChannels="2""#));
+        assert!(xml.contains(r#"bitrate="24000""#));
+        assert!(!xml.contains("albumArtURI"));
+
+        let sonos = build_didl(&meta, Some(9));
+        assert!(sonos.contains(r#"id="9""#));
+        assert!(sonos.contains(r#"duration="00:03:35""#));
+        assert!(sonos.contains("albumArtURI") && !sonos.contains("DLNA.ORG"));
+
+        meta.dlna_mp3 = Some(DlnaMp3 {
+            transcoded: false,
+            duration_ms: 0,
+            ..audio
+        });
+        meta.duration_secs = None;
+        let passthrough = build_didl(&meta, None);
+        assert!(!passthrough.contains("bitrate=") && !passthrough.contains("duration="));
+        assert!(passthrough.contains("DLNA.ORG_CI=0"));
+
+        meta.dlna_mp3 = None;
+        let generic = build_didl(&meta, None);
+        assert!(generic.contains(r#"id="spotify:track:123""#));
+        assert!(generic.contains(r#"protocolInfo="http-get:*:audio/mpeg:*""#));
+        assert!(generic.contains("albumArtURI") && !generic.contains("dc:creator"));
     }
 
     #[test]

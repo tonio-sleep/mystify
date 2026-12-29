@@ -487,6 +487,11 @@ fn parse_imports() -> Vec<(u64, &'static str)> {
     out
 }
 
+fn imports() -> &'static [(u64, &'static str)] {
+    static IMPORTS: OnceLock<Vec<(u64, &'static str)>> = OnceLock::new();
+    IMPORTS.get_or_init(parse_imports).as_slice()
+}
+
 /// Each memory page in the decompressed resource is preceded by its 12-byte
 /// address/length record. Keep page data in that buffer instead of copying the
 /// whole image into separate segment vectors when opening the engine.
@@ -498,16 +503,22 @@ struct Segment {
     pages: usize,
 }
 
-pub(crate) struct Memory {
+struct BaseMemory {
+    base: u64,
+    fsbase: u64,
+    heap: u64,
     data: Vec<u8>,
     segments: Vec<Segment>,
 }
 
-impl Memory {
+impl BaseMemory {
     fn from_image(image: Vec<u8>) -> Result<Self, String> {
         if image.len() < 34 || &image[..6] != b"SPMEM1" {
             return Err("invalid memory image".into());
         }
+        let base = u64::from_le_bytes(image[6..14].try_into().unwrap());
+        let fsbase = u64::from_le_bytes(image[14..22].try_into().unwrap());
+        let heap = u64::from_le_bytes(image[22..30].try_into().unwrap());
         let count = u32::from_le_bytes(image[30..34].try_into().unwrap()) as usize;
         let mut pos = 34usize;
         let mut pages: Vec<(u64, usize)> = Vec::with_capacity(count);
@@ -551,9 +562,89 @@ impl Memory {
             start = end;
         }
         Ok(Self {
+            base,
+            fsbase,
+            heap,
             data: image,
             segments,
         })
+    }
+}
+
+struct MemoryCache {
+    current: Option<(Arc<BaseMemory>, Instant)>,
+    cleaner: bool,
+}
+
+fn memory_cache() -> &'static Mutex<MemoryCache> {
+    static CACHE: OnceLock<Mutex<MemoryCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(MemoryCache {
+            current: None,
+            cleaner: false,
+        })
+    })
+}
+
+fn start_memory_cleaner() {
+    std::thread::spawn(|| {
+        let cache = memory_cache();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let expired = guard.current.as_ref().is_some_and(|(mem, used)| {
+                Arc::strong_count(mem) == 1 && used.elapsed() >= PROGRAM_IDLE
+            });
+            if expired {
+                guard.current = None;
+            }
+            if guard.current.is_none() {
+                guard.cleaner = false;
+                break;
+            }
+        }
+    });
+}
+
+fn base_memory() -> Result<Arc<BaseMemory>, String> {
+    let cache = memory_cache();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((mem, used)) = guard.current.as_mut() {
+        *used = Instant::now();
+        return Ok(mem.clone());
+    }
+    let raw = decompress_gz(MEMORY_GZ)?;
+    let mem = Arc::new(BaseMemory::from_image(raw)?);
+    guard.current = Some((mem.clone(), Instant::now()));
+    if !guard.cleaner {
+        guard.cleaner = true;
+        start_memory_cleaner();
+    }
+    Ok(mem)
+}
+
+/// Copy-on-write memory backed by a shared read-only base image. Only modified
+/// 4 KiB pages are allocated per runtime, cutting per-track PlayPlay RAM from
+/// ~44 MiB to a few hundred KiB while freeing the base image after idle.
+pub(crate) struct Memory {
+    base: Arc<BaseMemory>,
+    dirty: std::collections::HashMap<u64, Box<[u8; K_PAGE as usize]>>,
+}
+
+impl Memory {
+    #[cfg(test)]
+    fn from_image(image: Vec<u8>) -> Result<Self, String> {
+        Ok(Self {
+            base: Arc::new(BaseMemory::from_image(image)?),
+            dirty: std::collections::HashMap::new(),
+        })
+    }
+
+    fn from_shared(base: Arc<BaseMemory>) -> Self {
+        Self {
+            base,
+            dirty: std::collections::HashMap::new(),
+        }
     }
 
     #[inline]
@@ -561,29 +652,53 @@ impl Memory {
         let end = address
             .checked_add(size)
             .ok_or_else(|| "address overflow".to_string())?;
-        let idx = self.segments.partition_point(|s| s.start <= address);
+        let idx = self.base.segments.partition_point(|s| s.start <= address);
         if idx == 0 {
             return Err(format!("invalid memory access at {address:#x} ({size} bytes)"));
         }
         let i = idx - 1;
-        let seg = &self.segments[i];
+        let seg = &self.base.segments[i];
         if end > seg.start + (seg.pages as u64) * K_PAGE {
             return Err(format!("invalid memory access at {address:#x} ({size} bytes)"));
         }
         Ok(i)
     }
 
+    #[inline]
+    fn page_slice(&self, seg: &Segment, page: usize) -> &[u8] {
+        let page_addr = seg.start + (page as u64) * K_PAGE;
+        if let Some(buf) = self.dirty.get(&page_addr) {
+            &buf[..]
+        } else {
+            let src = seg.offset + page * PAGE_RECORD;
+            &self.base.data[src..src + K_PAGE as usize]
+        }
+    }
+
+    #[inline]
+    fn page_slice_mut(&mut self, seg_start: u64, seg_offset: usize, page: usize) -> &mut [u8] {
+        let page_addr = seg_start + (page as u64) * K_PAGE;
+        let base_data = &self.base.data;
+        let entry = self.dirty.entry(page_addr).or_insert_with(|| {
+            let src = seg_offset + page * PAGE_RECORD;
+            let mut copy = Box::new([0u8; K_PAGE as usize]);
+            copy.copy_from_slice(&base_data[src..src + K_PAGE as usize]);
+            copy
+        });
+        &mut entry[..]
+    }
+
     pub(crate) fn read(&self, address: u64, out: &mut [u8]) -> Result<(), String> {
         if out.is_empty() {
             return Ok(());
         }
-        let seg = &self.segments[self.find(address, out.len() as u64)?];
+        let seg = &self.base.segments[self.find(address, out.len() as u64)?];
         let mut offset = (address - seg.start) as usize;
         let page = offset / K_PAGE as usize;
         let within = offset % K_PAGE as usize;
         if within + out.len() <= K_PAGE as usize {
-            let src = seg.offset + page * PAGE_RECORD + within;
-            out.copy_from_slice(&self.data[src..src + out.len()]);
+            let slice = self.page_slice(seg, page);
+            out.copy_from_slice(&slice[within..within + out.len()]);
             return Ok(());
         }
         let mut done = 0;
@@ -591,8 +706,8 @@ impl Memory {
             let page = offset / K_PAGE as usize;
             let within = offset % K_PAGE as usize;
             let chunk = (K_PAGE as usize - within).min(out.len() - done);
-            let src = seg.offset + page * PAGE_RECORD + within;
-            out[done..done + chunk].copy_from_slice(&self.data[src..src + chunk]);
+            let slice = self.page_slice(seg, page);
+            out[done..done + chunk].copy_from_slice(&slice[within..within + chunk]);
             done += chunk;
             offset += chunk;
         }
@@ -604,14 +719,14 @@ impl Memory {
             return Ok(());
         }
         let i = self.find(address, data.len() as u64)?;
-        let seg = &self.segments[i];
+        let seg = &self.base.segments[i];
         let (seg_offset, seg_start) = (seg.offset, seg.start);
         let mut offset = (address - seg_start) as usize;
         let page = offset / K_PAGE as usize;
         let within = offset % K_PAGE as usize;
         if within + data.len() <= K_PAGE as usize {
-            let dst = seg_offset + page * PAGE_RECORD + within;
-            self.data[dst..dst + data.len()].copy_from_slice(data);
+            let slice = self.page_slice_mut(seg_start, seg_offset, page);
+            slice[within..within + data.len()].copy_from_slice(data);
             return Ok(());
         }
         let mut done = 0;
@@ -619,8 +734,8 @@ impl Memory {
             let page = offset / K_PAGE as usize;
             let within = offset % K_PAGE as usize;
             let chunk = (K_PAGE as usize - within).min(data.len() - done);
-            let dst = seg_offset + page * PAGE_RECORD + within;
-            self.data[dst..dst + chunk].copy_from_slice(&data[done..done + chunk]);
+            let slice = self.page_slice_mut(seg_start, seg_offset, page);
+            slice[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
             done += chunk;
             offset += chunk;
         }
@@ -668,22 +783,17 @@ pub(crate) struct PcodeRuntime {
     registers: Vec<u8>,
     temporaries: Vec<u8>,
     memory: Memory,
-    imports: Vec<(u64, &'static str)>,
+    imports: &'static [(u64, &'static str)],
 }
 
 impl PcodeRuntime {
     pub(crate) fn new() -> Result<Self, String> {
-        let raw = decompress_gz(MEMORY_GZ)?;
-        if raw.len() < 34 || &raw[..6] != b"SPMEM1" {
-            return Err("invalid memory image".into());
-        }
-        let base = u64::from_le_bytes(raw[6..14].try_into().unwrap());
-        let fsbase = u64::from_le_bytes(raw[14..22].try_into().unwrap());
-        let heap = u64::from_le_bytes(raw[22..30].try_into().unwrap());
+        let base_mem = base_memory()?;
+        let (base, fsbase, heap) = (base_mem.base, base_mem.fsbase, base_mem.heap);
         if heap < K_IMAGE_HEAP || heap > K_IMAGE_HEAP + K_HEAP_SIZE {
             return Err("invalid heap in memory image".into());
         }
-        let memory = Memory::from_image(raw)?;
+        let memory = Memory::from_shared(base_mem);
         // Verify program parses up front so failures are reported at open time.
         program()?;
         Ok(Self {
@@ -697,7 +807,7 @@ impl PcodeRuntime {
             registers: vec![0u8; 0x1400],
             temporaries: vec![0u8; 0x34c000],
             memory,
-            imports: parse_imports(),
+            imports: imports(),
         })
     }
 

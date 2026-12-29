@@ -756,12 +756,13 @@ impl App for Mystify {
             let a = d.player.snapshot();
             d.poll_remote_ab_minimized(&a);
             d.local = a.clone();
+            d.sync_upnp_playback();
             d.mix_tick();
             if let Some(media) = &mut d.media {
                 d.v.media_error = media.sync(&a).is_err();
             }
             if d.v.connect_remote.is_empty() {
-                d.audio = a;
+                d.audio = d.apply_upnp_display(&a);
             }
             d.tick_listening();
             d.tick_output_profile();
@@ -818,6 +819,7 @@ impl App for Mystify {
         // A covered window gets no frames, and the next song still needs its transition.
         if let Some(d) = self.desk.as_mut() {
             d.local = d.player.snapshot();
+            d.sync_upnp_playback();
             d.mix_tick();
             d.extensions_step(Some(ctx))
         }
@@ -827,6 +829,8 @@ impl App for Mystify {
             d.history_log.close();
             d.connect.close()
         }
+        crash::record("shutdown", "app closed cleanly");
+        crash::flush_session_log();
     }
 
     fn setup(&mut self, ctx: &mut Context) {

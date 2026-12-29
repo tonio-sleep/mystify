@@ -75,15 +75,30 @@ fn remote_image_url(raw: &str) -> Option<String> {
 }
 
 fn remote_track_fallback(rt: &connect::RemoteTrackView, duration_ms: u64) -> Track {
+    if local_files::is_local_uri(&rt.uri) {
+        if let Some(file) = local_files::file_for_uri(&rt.uri) {
+            return file.as_track();
+        }
+    }
+    let parsed_local = if local_files::is_local_uri(&rt.uri) {
+        local_files::parse_local_uri(&rt.uri)
+    } else {
+        None
+    };
     let meta = &rt.metadata;
     let pick = |keys: &[&str]| {
         keys.iter()
             .find_map(|k| meta.get(*k).filter(|v| !v.is_empty()).cloned())
     };
-    let title =
-        pick(&["title", "name", "track_name"]).unwrap_or_else(|| tr("Loading track…").into());
-    let artist_names = pick(&["artist_name", "artist_names", "artist"]).unwrap_or_default();
-    let album_title = pick(&["album_title", "album_name"]).unwrap_or_default();
+    let title = pick(&["title", "name", "track_name"])
+        .or_else(|| parsed_local.as_ref().map(|p| p.title.clone()).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| tr("Loading track…").into());
+    let artist_names = pick(&["artist_name", "artist_names", "artist"])
+        .or_else(|| parsed_local.as_ref().map(|p| p.artist.clone()).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    let album_title = pick(&["album_title", "album_name"])
+        .or_else(|| parsed_local.as_ref().map(|p| p.album.clone()).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
     let album_uri = if rt.album_uri.is_empty() {
         pick(&["album_uri"]).unwrap_or_default()
     } else {
@@ -94,7 +109,7 @@ fn remote_track_fallback(rt: &connect::RemoteTrackView, duration_ms: u64) -> Tra
     } else {
         rt.artist_uri.clone()
     };
-    let album = (!album_uri.is_empty()).then(|| AlbumRef {
+    let album = (!album_uri.is_empty() || !album_title.is_empty()).then(|| AlbumRef {
         uri: album_uri,
         name: album_title,
     });
@@ -117,6 +132,7 @@ fn remote_track_fallback(rt: &connect::RemoteTrackView, duration_ms: u64) -> Tra
     }
     let duration = pick(&["duration"])
         .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| parsed_local.as_ref().map(|p| p.duration_ms).filter(|d| *d > 0))
         .unwrap_or(duration_ms);
     Track {
         uri: rt.uri.clone(),
@@ -1280,7 +1296,8 @@ impl Desk {
     }
 
     fn active_remote_id(&self, local: &PlayerState) -> Option<String> {
-        if self.extra.no_connect || !self.v.connect.enabled || !self.v.connect.connected {
+        // The local queue drives DLNA even though the local audio output is paused.
+        if self.v.casting.upnp.is_active() || self.extra.no_connect || !self.v.connect.enabled || !self.v.connect.connected {
             return None;
         }
         let cluster = self.v.connect.cluster.as_ref()?;
@@ -1412,6 +1429,19 @@ impl Desk {
         let Some(cluster) = &self.v.connect.cluster else { return };
         let from = cluster.active_device_id.clone();
         if from.is_empty() || to.is_empty() || from == to {
+            return;
+        }
+        if from == self.v.connect.local_id
+            && self
+                .local
+                .now_playing
+                .as_ref()
+                .is_some_and(|t| local_files::is_local_uri(&t.uri))
+        {
+            ctx.toast(
+                Some(Icon::Info),
+                tr("Local files can only play on this computer."),
+            );
             return;
         }
         let paused = if from == self.v.connect.local_id {
@@ -1956,15 +1986,20 @@ impl Desk {
         }
     }
     pub fn tick(&mut self, ctx: &mut Context) {
+        if !self.player.has_waker() {
+            if let Some(waker) = ctx.waker() {
+                self.player.set_waker(move || waker.wake());
+            }
+        }
         self.set_net_paused(false);
         #[cfg(windows)]
         setup::handoff(ctx, &mut self.setup_child);
         if self.v.loading_since.is_none() && self.loading.contains_key(&self.route) {
             self.v.loading_since = Some(ctx.time);
         }
-        self.sync_connect(ctx);
         let local = self.player.snapshot();
         self.local = local.clone();
+        self.sync_connect(ctx);
         self.mix_tick();
         let remote_id = self.active_remote_id(local.as_ref());
         if remote_id.is_some() && self.v.connect_remote.is_empty() && local.ab_repeat != mystify_player::AbRepeat::Off {
@@ -2251,5 +2286,35 @@ mod tests {
                 "spotify:artist:y"
             ]
         );
+    }
+
+    #[test]
+    fn remote_track_fallback_parses_local_uri_without_metadata() {
+        let rt = crate::connect::RemoteTrackView {
+            uri: "spotify:local:Daft+Punk:Discovery:One+More+Time:320".into(),
+            ..Default::default()
+        };
+        let track = super::remote_track_fallback(&rt, 0);
+        assert_eq!(track.title, "One More Time");
+        assert_eq!(track.artist_names, "Daft Punk");
+        assert_eq!(track.album.as_ref().map(|a| a.name.as_str()), Some("Discovery"));
+        assert_eq!(track.duration_ms, 320_000);
+    }
+
+    #[test]
+    fn remote_track_fallback_prefers_metadata_over_local_uri() {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert("title".into(), "Custom Title".into());
+        metadata.insert("artist_name".into(), "Custom Artist".into());
+        let rt = crate::connect::RemoteTrackView {
+            uri: "spotify:local:Daft+Punk:Discovery:One+More+Time:320".into(),
+            metadata,
+            ..Default::default()
+        };
+        let track = super::remote_track_fallback(&rt, 0);
+        assert_eq!(track.title, "Custom Title");
+        assert_eq!(track.artist_names, "Custom Artist");
+        assert_eq!(track.album.as_ref().map(|a| a.name.as_str()), Some("Discovery"));
+        assert_eq!(track.duration_ms, 320_000);
     }
 }

@@ -17,6 +17,7 @@ lab = ["mystify-player/lab"]
 rust-glass = { path = "../../vendor/rust-glass" }
 mystify-core = { path = "../mystify-core" }
 mystify-player = { path = "../mystify-player" }
+log = "0.4"
 tokio = { workspace = true, features = ["time"] }
 serde.workspace = true
 serde_json.workspace = true

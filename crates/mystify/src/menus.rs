@@ -424,7 +424,7 @@ impl Desk {
     }
 
     /// Dialogs sit in the middle of the window, menus where they were opened.
-    fn menu_area(&self, ctx: &Context, m: &Menu, entries: &[Entry]) -> Rect {
+    fn menu_area(&self, ctx: &mut Context, m: &Menu, entries: &[Entry]) -> Rect {
         let size = Self::menu_size(ctx, m, entries);
         if m.is_dialog() || matches!(m, Logout) {
             Rect::from_center_size(ctx.screen.center(), size)
@@ -432,7 +432,7 @@ impl Desk {
             Rect::from_min_size(self.v.menu_pos, size).clamp_inside(ctx.screen.shrink(12.))
         }
     }
-    fn menu_size(ctx: &Context, m: &Menu, entries: &[Entry]) -> Vec2 {
+    fn menu_size(ctx: &mut Context, m: &Menu, entries: &[Entry]) -> Vec2 {
         let dialog = m.is_dialog();
         let w = if matches!(m, ProfileEdit { .. }) {
             448.
@@ -440,6 +440,20 @@ impl Desk {
             520.
         } else if dialog {
             428.
+        } else if matches!(m, ShuffleStyle) {
+            let max_w = (ctx.screen.width() - 24.).clamp(278., 380.);
+            entries
+                .iter()
+                .map(|e| {
+                    let lw = ctx.measure(&e.label, 14.5, Weight::Medium).x;
+                    let hw = e
+                        .hint
+                        .as_deref()
+                        .map_or(0., |h| ctx.measure(h, 12.5, Weight::Medium).x + 20.);
+                    lw + hw + MENU_PAD * 2. + 66.
+                })
+                .fold(278_f32, f32::max)
+                .min(max_w)
         } else if matches!(m, Song(..)) || matches!(m, Artist { .. }) || matches!(m, TrackColumns) {
             286.
         } else {

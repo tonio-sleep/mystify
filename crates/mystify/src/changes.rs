@@ -358,6 +358,10 @@ impl Change {
         }
     }
 }
+fn likes_into_collection(uri: &str, is_liked_episode: bool) -> bool {
+    uri.starts_with("spotify:track:") || local_files::is_local_uri(uri) || is_liked_episode
+}
+
 impl Desk {
     pub fn undo_song_removal(&mut self, ctx: &mut Context) -> bool {
         let Some((change, when)) = self.v.collection_tools.last_removal.as_ref() else {
@@ -608,7 +612,7 @@ impl Desk {
             && (self.likes.contains(&t.uri)
                 || t.album.is_some()
                 || self.route == Route::item(LIKED));
-        if t.uri.starts_with("spotify:track:") || is_liked_episode {
+        if likes_into_collection(&t.uri, is_liked_episode) {
             if !self.pages.contains_key(&Route::item(LIKED)) {
                 self.reload(Route::item(LIKED));
                 ctx.toast(Some(Icon::Clock), tr("Refreshing Liked Songs"));
@@ -669,5 +673,12 @@ mod tests {
         let Page::List(l) = p else { panic!() };
         assert_eq!(l.uids, ["b", "a"]);
         assert_eq!(l.total_tracks, 2);
+    }
+    #[test]
+    fn likes_into_collection_includes_local_files() {
+        assert!(likes_into_collection("spotify:track:3zOYmiNOuyDL0ClxJcEJ0T", false));
+        assert!(likes_into_collection("spotify:local:Artist:Album:Title:180", false));
+        assert!(likes_into_collection("spotify:episode:3zOYmiNOuyDL0ClxJcEJ0T", true));
+        assert!(!likes_into_collection("spotify:episode:3zOYmiNOuyDL0ClxJcEJ0T", false));
     }
 }

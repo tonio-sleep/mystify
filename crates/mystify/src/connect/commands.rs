@@ -49,17 +49,52 @@ impl Selection {
     fn play(c: &Value) -> Self {
         let opts = &c["options"];
         let skip = &opts["skip_to"];
-        let index = skip["track_index"].as_u64().map(|n| n as usize);
+        let page_index = skip["page_index"].as_u64().map(|n| n as usize);
+        let index = skip["track_index"]
+            .as_u64()
+            .or_else(|| skip["index"].as_u64())
+            .map(|n| n as usize);
         let mut uri = text(&skip["track_uri"]);
-        let uid = text(&skip["track_uid"]);
+        if uri.is_empty() {
+            uri = text(&skip["uri"]);
+        }
+        let mut uid = text(&skip["track_uid"]);
+        if uid.is_empty() {
+            uid = text(&skip["uid"]);
+        }
         let context = text(&c["context"]["uri"]);
-        if uri.is_empty() && route(context).is_none() {
-            let tracks = &c["context"]["pages"][0]["tracks"];
-            let target = tracks
-                .as_array()
-                .and_then(|ts| ts.iter().find(|t| !uid.is_empty() && t["uid"] == uid))
-                .unwrap_or(&tracks[index.unwrap_or_default()]);
-            uri = text(&target["uri"]);
+        if uri.is_empty() {
+            if let Some(pages) = c["context"]["pages"].as_array() {
+                if !uid.is_empty() {
+                    uri = pages
+                        .iter()
+                        .filter_map(|p| p["tracks"].as_array())
+                        .flatten()
+                        .find(|t| t["uid"] == uid)
+                        .map(|t| text(&t["uri"]))
+                        .unwrap_or_default();
+                } else if let Some(i) = index {
+                    uri = pages
+                        .get(page_index.unwrap_or(0))
+                        .map(|p| text(&p["tracks"][i]["uri"]))
+                        .filter(|u| !u.is_empty())
+                        .or_else(|| {
+                            page_index
+                                .and_then(|_| pages.first())
+                                .map(|p| text(&p["tracks"][i]["uri"]))
+                                .filter(|u| !u.is_empty())
+                        })
+                        .unwrap_or_default();
+                } else if route(context).is_none() {
+                    uri = pages
+                        .first()
+                        .map(|p| text(&p["tracks"][0]["uri"]))
+                        .unwrap_or_default();
+                }
+            }
+        }
+        if uri.is_empty() {
+            uri = text(&c["track"]["uri"]);
         }
         Self {
             context: context.into(),
@@ -81,7 +116,7 @@ impl Selection {
         if uri.is_empty() {
             uri = from_gid(&t.gid)?;
         }
-        if !item(&uri) {
+        if !item(&uri) && !local_files::is_playable_local(&uri) {
             return None;
         }
         let paused = match text(&c["options"]["restore_paused"])
@@ -220,15 +255,51 @@ impl Selection {
         })
     }
 
+    fn matches_cached(&self, page: &Page) -> bool {
+        if !self.uid.is_empty() && self.uri.is_empty() {
+            return matches!(page, Page::List(p) if p.uids.iter().any(|u| u == &self.uid));
+        }
+        !self.uri.is_empty()
+    }
+
     async fn resolve(&self, jobs: &Jobs) -> Option<PlayerCommand> {
         if let Some(r) = route(&self.context) {
-            if let Ok(page) = jobs.fetch(&r).await {
+            if !self.uid.is_empty() || !self.uri.is_empty() {
+                if let Some(page) = jobs.cached_page(&r).await {
+                    if self.matches_cached(&page) {
+                        if let Some(cmd) = self.select(&page) {
+                            return Some(cmd);
+                        }
+                    }
+                }
+            }
+            if item(&self.uri) {
+                if let Ok(Ok(page)) = timeout(Duration::from_millis(2500), jobs.fetch(&r)).await {
+                    if let Some(cmd) = self.select(&page) {
+                        return Some(cmd);
+                    }
+                }
+            } else if let Ok(page) = jobs.fetch(&r).await {
                 if let Some(cmd) = self.select(&page) {
                     return Some(cmd);
                 }
             }
         }
-        if self.context == self.uri || !item(&self.uri) {
+        if !item(&self.uri) {
+            if let Some(file) = local_files::file_for_uri(&self.uri) {
+                let track = file.as_track();
+                return Some(PlayerCommand::Transfer {
+                    label: track.title.clone(),
+                    uri: track.uri.clone(),
+                    tracks: vec![track.clone()],
+                    index: 0,
+                    position_ms: self.position.min(track.duration_ms.saturating_sub(1)),
+                    paused: self.paused,
+                });
+            }
+            return None;
+        }
+        if self.context == self.uri {
             return None;
         }
         self.select(&jobs.fetch(&Route::item(&self.uri)).await.ok()?)
@@ -275,7 +346,16 @@ pub(super) async fn apply(
     match endpoint {
         "transfer" | "play" => {
             let sel = if endpoint == "transfer" {
-                Selection::transfer(c, now_ms())?
+                match Selection::transfer(c, now_ms()) {
+                    Some(sel) => sel,
+                    None if state::controllable(&s) => {
+                        if text(&c["options"]["restore_paused"]).eq_ignore_ascii_case("resume") {
+                            player.send(PlayerCommand::SetPaused(false));
+                        }
+                        return Some(());
+                    }
+                    None => return None,
+                }
             } else {
                 Selection::play(c)
             };
@@ -452,5 +532,176 @@ mod tests {
             from_gid(&1u128.to_be_bytes()).unwrap(),
             "spotify:track:0000000000000000000001"
         );
+    }
+
+    #[test]
+    fn play_liked_songs_resolves_uri_from_context_pages_by_uid() {
+        let [t0, t1, t2] = [
+            "3FZoov0ORtnr8TznSNI1y2",
+            "3zOYmiNOuyDL0ClxJcEJ0T",
+            "7ouMYWpwJ422jRcDASZB7P",
+        ]
+        .map(|id| format!("spotify:track:{id}"));
+        let page = Page::List(PlaylistPage {
+            tracks: [t0.as_str(), t1.as_str(), t2.as_str()]
+                .into_iter()
+                .map(|uri| Track {
+                    uri: uri.into(),
+                    playable: true,
+                    duration_ms: 90000,
+                    ..Default::default()
+                })
+                .collect(),
+            uids: Vec::new(),
+            ..Default::default()
+        });
+        let cmd = json!({
+            "context": {
+                "uri": "spotify:user:alice:collection",
+                "pages": [{
+                    "tracks": [
+                        { "uri": t0, "uid": "u0" },
+                        { "uri": t1, "uid": "u1" },
+                        { "uri": t2, "uid": "u2" }
+                    ]
+                }]
+            },
+            "options": {
+                "skip_to": { "track_uid": "u2" }
+            }
+        });
+        let sel = Selection::play(&cmd);
+        assert_eq!(sel.uri, t2);
+        assert!(matches!(
+            sel.select(&page),
+            Some(PlayerCommand::Transfer { index: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn play_liked_songs_resolves_uri_from_context_pages_by_page_and_index() {
+        let [t0, t1, t2] = [
+            "3FZoov0ORtnr8TznSNI1y2",
+            "3zOYmiNOuyDL0ClxJcEJ0T",
+            "7ouMYWpwJ422jRcDASZB7P",
+        ]
+        .map(|id| format!("spotify:track:{id}"));
+        let page = Page::List(PlaylistPage {
+            tracks: [t0.as_str(), t1.as_str(), t2.as_str()]
+                .into_iter()
+                .map(|uri| Track {
+                    uri: uri.into(),
+                    playable: true,
+                    duration_ms: 90000,
+                    ..Default::default()
+                })
+                .collect(),
+            uids: Vec::new(),
+            ..Default::default()
+        });
+        let cmd = json!({
+            "context": {
+                "uri": "spotify:user:alice:collection",
+                "pages": [
+                    { "tracks": [{ "uri": t0, "uid": "u0" }, { "uri": t1, "uid": "u1" }] },
+                    { "tracks": [{ "uri": t2, "uid": "u2" }] }
+                ]
+            },
+            "options": {
+                "skip_to": { "page_index": 1, "track_index": 0 }
+            }
+        });
+        let sel = Selection::play(&cmd);
+        assert_eq!(sel.uri, t2);
+        assert!(matches!(
+            sel.select(&page),
+            Some(PlayerCommand::Transfer { index: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn play_liked_songs_without_skip_to_starts_at_zero() {
+        let [t0, t1] = [
+            "3FZoov0ORtnr8TznSNI1y2",
+            "3zOYmiNOuyDL0ClxJcEJ0T",
+        ]
+        .map(|id| format!("spotify:track:{id}"));
+        let page = Page::List(PlaylistPage {
+            tracks: [t0.as_str(), t1.as_str()]
+                .into_iter()
+                .map(|uri| Track {
+                    uri: uri.into(),
+                    playable: true,
+                    duration_ms: 90000,
+                    ..Default::default()
+                })
+                .collect(),
+            uids: Vec::new(),
+            ..Default::default()
+        });
+        let cmd = json!({
+            "context": { "uri": "spotify:user:alice:collection" },
+            "options": {}
+        });
+        let sel = Selection::play(&cmd);
+        assert!(sel.uri.is_empty());
+        assert!(matches!(
+            sel.select(&page),
+            Some(PlayerCommand::Transfer { index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn cached_match_requires_uid_when_uri_missing() {
+        let sel = Selection {
+            uid: "840cc65b8ed9b15ea232".into(),
+            ..Default::default()
+        };
+        let without_uid = Page::List(PlaylistPage {
+            uids: vec!["other".into()],
+            ..Default::default()
+        });
+        let with_uid = Page::List(PlaylistPage {
+            uids: vec!["other".into(), "840cc65b8ed9b15ea232".into()],
+            ..Default::default()
+        });
+        assert!(!sel.matches_cached(&without_uid));
+        assert!(sel.matches_cached(&with_uid));
+    }
+
+    #[test]
+    fn play_resolves_track_from_single_page_when_page_index_nonzero() {
+        let [t0, t1] = [
+            "3FZoov0ORtnr8TznSNI1y2",
+            "3zOYmiNOuyDL0ClxJcEJ0T",
+        ]
+        .map(|id| format!("spotify:track:{id}"));
+        let cmd = json!({
+            "context": {
+                "uri": "spotify:user:alice:collection",
+                "pages": [{
+                    "tracks": [
+                        { "uri": t0 },
+                        { "uri": t1 }
+                    ]
+                }]
+            },
+            "options": {
+                "skip_to": { "page_index": 2, "track_index": 1 }
+            }
+        });
+        let sel = Selection::play(&cmd);
+        assert_eq!(sel.uri, t1);
+    }
+
+    #[test]
+    fn play_resolves_fallback_uri_from_top_level_track() {
+        let cmd = json!({
+            "context": { "uri": "spotify:user:alice:collection" },
+            "track": { "uri": URI },
+            "options": {}
+        });
+        let sel = Selection::play(&cmd);
+        assert_eq!(sel.uri, URI);
     }
 }

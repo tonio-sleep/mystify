@@ -22,11 +22,15 @@ pub struct QueueModel {
     pub(crate) smart_order: Vec<SmartSlot>,
     pub(crate) smart_pos: usize,
     pub(crate) smart_current: Option<usize>,
+    pub(crate) smart_played: HashSet<usize>,
+    pub(crate) smart_removed: HashSet<usize>,
     pub up_next: Vec<Track>,
     pub auto_advance: bool,
     pub(crate) autoplay_tracks: Vec<Track>,
     pub(crate) autoplay_next: usize,
     pub(crate) autoplay_current: Option<usize>,
+    pub(crate) autoplay_origin: HashMap<String, usize>,
+    pub(crate) autoplay_origin_seq: usize,
     pub(crate) seen_uris: HashSet<String>,
     pub(crate) before_dj: Option<(bool, RepeatMode, bool)>,
     pub(crate) revision: u64,
@@ -55,11 +59,15 @@ impl Default for QueueModel {
             smart_order: Vec::new(),
             smart_pos: 0,
             smart_current: None,
+            smart_played: HashSet::new(),
+            smart_removed: HashSet::new(),
             up_next: Vec::new(),
             auto_advance: true,
             autoplay_tracks: Vec::new(),
             autoplay_next: 0,
             autoplay_current: None,
+            autoplay_origin: HashMap::new(),
+            autoplay_origin_seq: 0,
             seen_uris: HashSet::new(),
             before_dj: None,
             revision: 0,
@@ -75,14 +83,22 @@ impl Default for QueueModel {
 }
 
 pub(crate) fn time_seed(extra: usize) -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x9E37_79B9_7F4A_7C15);
-    nanos ^ ((extra as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ 0xA5A5_5A5A_1234_5678
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    nanos
+        ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ ((extra as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ 0xA5A5_5A5A_1234_5678
 }
 
 pub(crate) fn shuffle_with_seed(rest: &mut [usize], mut seed: u64) {
+    if seed == 0 {
+        seed = 0x9E37_79B9_7F4A_7C15;
+    }
     for i in (1..rest.len()).rev() {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -132,6 +148,8 @@ impl QueueModel {
             self.autoplay_tracks.clear();
             self.autoplay_next = 0;
             self.autoplay_current = None;
+            self.autoplay_origin.clear();
+            self.autoplay_origin_seq = 0;
             self.revision = self.revision.wrapping_add(1);
             if let Some(pos) = self.shuffle_order.iter().position(|&i| i == idx) {
                 if pos > self.shuffle_pos {
@@ -199,9 +217,13 @@ impl QueueModel {
         self.smart_order.clear();
         self.smart_pos = 0;
         self.smart_current = None;
+        self.smart_played.clear();
+        self.smart_removed.clear();
         self.autoplay_tracks.clear();
         self.autoplay_next = 0;
         self.autoplay_current = None;
+        self.autoplay_origin.clear();
+        self.autoplay_origin_seq = 0;
         self.seen_uris.clear();
         for t in &self.context_tracks {
             if !t.uri.is_empty() {
@@ -234,10 +256,94 @@ impl QueueModel {
             if t.uri.is_empty() || self.is_blocked(&t) || !self.seen_uris.insert(t.uri.clone()) {
                 continue;
             }
+            let rank = self.autoplay_origin_seq;
+            self.autoplay_origin_seq = self.autoplay_origin_seq.wrapping_add(1);
+            self.autoplay_origin.insert(t.uri.clone(), rank);
             self.autoplay_tracks.push(t);
             added += 1;
         }
         added
+    }
+
+    /// Track immediately preceding the unplayed autoplay tail, so Balanced can
+    /// avoid immediately repeating its artist when reordering Similar songs.
+    fn autoplay_anchor(&self) -> Option<&Track> {
+        let len = self.context_tracks.len();
+        let last_context = if self.smart_active() {
+            self.smart_order
+                .iter()
+                .skip(self.smart_pos + 1)
+                .rev()
+                .find_map(|&slot| match slot {
+                    SmartSlot::Context(i) => self
+                        .context_tracks
+                        .get(i)
+                        .filter(|t| t.is_playable() && !self.is_blocked(t)),
+                    SmartSlot::Smart(i) => self
+                        .smart_tracks
+                        .get(i)
+                        .filter(|t| t.is_playable() && !self.is_blocked(t)),
+                })
+        } else if self.shuffle && self.shuffle_order.len() == len {
+            self.shuffle_order
+                .iter()
+                .skip(self.shuffle_pos + 1)
+                .rev()
+                .find_map(|&i| {
+                    self.context_tracks
+                        .get(i)
+                        .filter(|t| t.is_playable() && !self.is_blocked(t))
+                })
+        } else {
+            self.context_tracks
+                .iter()
+                .skip(self.context_index + 1)
+                .rev()
+                .find(|t| t.is_playable() && !self.is_blocked(t))
+        };
+        last_context
+            .or_else(|| self.up_next.iter().rev().find(|t| t.is_playable() && !self.is_blocked(t)))
+            .or_else(|| self.current_ref())
+    }
+
+    fn autoplay_tail_start(&self) -> usize {
+        self.autoplay_current
+            .map_or(self.autoplay_next, |c| self.autoplay_next.max(c + 1))
+            .min(self.autoplay_tracks.len())
+    }
+
+    /// Reorder only the unplayed autoplay tail ("Similar songs") according to
+    /// the active shuffle style without disturbing already-played items.
+    pub(crate) fn reorder_autoplay(&mut self) {
+        let start = self.autoplay_tail_start();
+        if !self.shuffle || start.saturating_add(1) >= self.autoplay_tracks.len() {
+            return;
+        }
+        let anchor = self.autoplay_anchor().cloned().unwrap_or_default();
+        let tail_len = self.autoplay_tracks.len() - start;
+        let mut scratch = Vec::with_capacity(tail_len + 1);
+        scratch.push(anchor);
+        scratch.extend(self.autoplay_tracks.drain(start..));
+        let mut order: Vec<usize> = (0..scratch.len()).collect();
+        self.listening.reorder(&scratch, &mut order);
+        let mut slots: Vec<Option<Track>> = scratch.into_iter().map(Some).collect();
+        for &idx in &order[1..] {
+            if let Some(track) = slots[idx].take() {
+                self.autoplay_tracks.push(track);
+            }
+        }
+    }
+
+    /// Restore the unplayed autoplay tail to its arrival order when shuffle is
+    /// turned off, without re-adding already-played items.
+    pub(crate) fn restore_autoplay_order(&mut self) {
+        let start = self.autoplay_tail_start();
+        if start.saturating_add(1) >= self.autoplay_tracks.len() {
+            return;
+        }
+        let origin = &self.autoplay_origin;
+        self.autoplay_tracks[start..]
+            .sort_by_key(|t| origin.get(&t.uri).copied().unwrap_or(usize::MAX));
     }
 
     pub(crate) fn reset_shuffle(&mut self, first: usize) {
@@ -341,6 +447,8 @@ impl QueueModel {
         let unused_smart: Vec<usize> = (0..self.smart_tracks.len())
             .filter(|i| {
                 !used_smart.contains(i)
+                    && !self.smart_played.contains(i)
+                    && !self.smart_removed.contains(i)
                     && self
                         .smart_tracks
                         .get(*i)
@@ -395,6 +503,7 @@ impl QueueModel {
             return false;
         };
         self.smart_order.remove(pos);
+        self.smart_removed.insert(s_idx);
         if pos < self.smart_pos {
             self.smart_pos -= 1;
         }
@@ -404,6 +513,19 @@ impl QueueModel {
 
     /// Reorder only the unplayed tail. Include the current context song as the
     /// fixed first element so Balanced can avoid immediately repeating its artist.
+    pub(crate) fn reorder_active(&mut self) {
+        if !self.shuffle { return; }
+        if self.shuffle_order.len() != self.context_tracks.len() {
+            self.reset_shuffle(self.context_index);
+        } else if self.shuffle_pos < self.shuffle_order.len() {
+            self.listening.reorder(&self.context_tracks, &mut self.shuffle_order[self.shuffle_pos..]);
+        }
+        if self.listening.mode == ShuffleMode::Smart && !self.smart_tracks.is_empty() {
+            self.rebuild_smart_order();
+        }
+        self.reorder_autoplay();
+    }
+
     pub(crate) fn set_shuffle_mode(&mut self, mode: ShuffleMode) {
         self.listening.mode = mode;
         if mode != ShuffleMode::Smart {
@@ -411,15 +533,7 @@ impl QueueModel {
             self.smart_pos = 0;
             self.smart_current = None;
         }
-        if !self.shuffle { return; }
-        if self.shuffle_order.len() != self.context_tracks.len() {
-            self.reset_shuffle(self.context_index);
-        } else {
-            self.listening.reorder(&self.context_tracks, &mut self.shuffle_order[self.shuffle_pos..]);
-        }
-        if mode == ShuffleMode::Smart && !self.smart_tracks.is_empty() {
-            self.rebuild_smart_order();
-        }
+        self.reorder_active();
     }
 
     pub(crate) fn current_ref(&self) -> Option<&Track> {
@@ -444,8 +558,12 @@ impl QueueModel {
             self.smart_order.clear();
             self.smart_pos = 0;
             self.smart_current = None;
-        } else if self.listening.mode == ShuffleMode::Smart && !self.smart_tracks.is_empty() {
-            self.rebuild_smart_order();
+            self.restore_autoplay_order();
+        } else {
+            if self.listening.mode == ShuffleMode::Smart && !self.smart_tracks.is_empty() {
+                self.rebuild_smart_order();
+            }
+            self.reorder_autoplay();
         }
     }
 
@@ -533,6 +651,7 @@ impl QueueModel {
                             if track.is_playable() && !self.is_blocked(track) {
                                 self.smart_pos = pos;
                                 self.smart_current = Some(s_idx);
+                                self.smart_played.insert(s_idx);
                                 self.autoplay_current = None;
                                 self.listening.manual = false;
                                 return Some(track.clone());
@@ -547,6 +666,7 @@ impl QueueModel {
                 self.reset_shuffle(start);
                 self.context_index = start;
                 self.smart_current = None;
+                self.smart_played.clear();
                 self.autoplay_current = None;
                 self.smart_order.clear();
                 self.smart_pos = 0;
@@ -717,12 +837,16 @@ impl QueueModel {
             }
         }
         if self.smart_active() {
+            let leaving = self.smart_current;
             while self.smart_pos > 0 {
                 self.smart_pos -= 1;
                 match self.smart_order[self.smart_pos] {
                     SmartSlot::Context(idx) => {
                         if let Some(t) = self.context_tracks.get(idx) {
                             if t.is_playable() && !self.is_blocked(t) {
+                                if let Some(left) = leaving {
+                                    self.smart_played.remove(&left);
+                                }
                                 self.smart_current = None;
                                 self.context_index = idx;
                                 if let Some(sp) = self.shuffle_order.iter().position(|&i| i == idx) {
@@ -735,6 +859,9 @@ impl QueueModel {
                     SmartSlot::Smart(s_idx) => {
                         if let Some(t) = self.smart_tracks.get(s_idx) {
                             if t.is_playable() && !self.is_blocked(t) {
+                                if let Some(left) = leaving.filter(|&l| l != s_idx) {
+                                    self.smart_played.remove(&left);
+                                }
                                 self.smart_current = Some(s_idx);
                                 return Some(t.clone());
                             }
@@ -1144,6 +1271,7 @@ impl QueueModel {
                     self.smart_pos = pos;
                 }
                 self.smart_current = Some(s_idx);
+                self.smart_played.insert(s_idx);
                 self.autoplay_current = None;
                 self.listening.manual = false;
                 self.smart_tracks.get(s_idx).cloned()

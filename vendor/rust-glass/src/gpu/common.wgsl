@@ -28,11 +28,30 @@ struct Mask {
 // Signed distance and outward normal of a rounded rectangle with continuous
 // curvature corners (a superellipse of exponent `n`). x = distance, yz = normal.
 fn sd_squircle(p: vec2f, half: vec2f, r_in: vec2f, n: f32) -> vec3f {
-    let r = max(min(r_in, half), vec2f(0.001));
     let s = select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+    // Fast path for sharp rectangles (backgrounds, dividers, flat fills).
+    if (r_in.x <= 0.0 && r_in.y <= 0.0) {
+        let e = abs(p) - half;
+        if (e.x > 0.0 && e.y > 0.0) {
+            let l = length(e);
+            return vec3f(l, s * e / max(l, 1e-5));
+        }
+        if (e.x > e.y) {
+            return vec3f(e.x, s.x, 0.0);
+        }
+        return vec3f(e.y, 0.0, s.y);
+    }
+    let r = max(min(r_in, half), vec2f(0.001));
     let q = abs(p) - (half - r);
     if (q.x > 0.0 && q.y > 0.0) {
         let u = q / r;
+        // Fast path for standard circular/elliptical corners (n == 2) without pow().
+        if (abs(n - 2.0) < 0.01) {
+            let l = length(u);
+            let g = u / (max(l, 1e-5) * r);
+            let gl = max(length(g), 1e-5);
+            return vec3f((l - 1.0) / gl, s * g / gl);
+        }
         let l = pow(pow(u.x, n) + pow(u.y, n), 1.0 / n);
         let k = pow(l, 1.0 - n);
         let g = vec2f(pow(u.x, n - 1.0), pow(u.y, n - 1.0)) * k / r;

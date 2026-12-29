@@ -1,10 +1,220 @@
-//! What a bug report needs to know about the build and the machine.
+//! What a bug report needs to know about the build, hardware, live GPU/FPS profile, and session.
 //!
 //! The text ends up in public issues, so every field is listed here by hand: no account, paths,
 //! host, device or song names, and no raw error texts.
 use crate::{model::*, updater::CURRENT_VERSION, Desk};
-use rust_glass::{prelude::*, winit::{raw_window_handle::{HasWindowHandle, RawWindowHandle}, window::Window}};
 use mystify_player::PlayerState;
+use rust_glass::{
+    prelude::*,
+    winit::{
+        raw_window_handle::{HasWindowHandle, RawWindowHandle},
+        window::Window,
+    },
+};
+
+/// Rolling 10-second summary of actual GPU/UI frame activity.
+#[derive(Clone, Debug, Default)]
+struct WindowSummary {
+    secs: f64,
+    presented: u64,
+    skipped: u64,
+    full_redraws: u64,
+    partial_redraws: u64,
+    upload_frames: u64,
+    anim_frames: u64,
+    desktop_uploads: u64,
+    gpu_avg_ms: Option<f32>,
+    gpu_max_ms: Option<f32>,
+    ui_avg_ms: f32,
+    ui_max_ms: f32,
+    enc_avg_ms: f32,
+    enc_max_ms: f32,
+    max_passes: u32,
+    max_glasses: u32,
+    avg_redrawn_kpx: f64,
+    avg_captured_kpx: f64,
+}
+
+impl WindowSummary {
+    fn fps(&self) -> f64 {
+        if self.secs > 0.05 {
+            self.presented as f64 / self.secs
+        } else {
+            0.0
+        }
+    }
+
+    fn format_short(&self) -> String {
+        let gpu = match (self.gpu_avg_ms, self.gpu_max_ms) {
+            (Some(a), Some(m)) => format!("avg {a:.1} ms / max {m:.1} ms"),
+            _ => "unknown".into(),
+        };
+        format!(
+            "{:.1} rendered fps ({} presented, {} skipped in {:.1}s) | redraws: {} full, {} partial | uploads={}, desktop_caps={}, anim={} | UI avg {:.1}/max {:.1} ms | enc avg {:.1}/max {:.1} ms | GPU {gpu} | max passes={}, glasses={}, avg redrawn {:.1} kpx, avg captured {:.1} kpx",
+            self.fps(),
+            self.presented,
+            self.skipped,
+            self.secs,
+            self.full_redraws,
+            self.partial_redraws,
+            self.upload_frames,
+            self.desktop_uploads,
+            self.anim_frames,
+            self.ui_avg_ms,
+            self.ui_max_ms,
+            self.enc_avg_ms,
+            self.enc_max_ms,
+            self.max_passes,
+            self.max_glasses,
+            self.avg_redrawn_kpx,
+            self.avg_captured_kpx,
+        )
+    }
+}
+
+/// Snapshot of user-facing settings and runtime state used to log state transitions cleanly.
+#[derive(Clone, Debug, PartialEq)]
+struct LoggedState {
+    focused: bool,
+    window_desc: String,
+    pane: Pane,
+    lyrics_open: bool,
+    expanded: bool,
+    graphics: Graphics,
+    effective_quality: Quality,
+    fps_limit: FpsLimit,
+    eco: bool,
+    reduce: bool,
+    skin: Skin,
+    theme: String,
+    desktop_on: bool,
+    desktop_blur: u8,
+    desktop_dim: u8,
+    moving_bg: bool,
+    canvas: bool,
+    eq_enabled: bool,
+    pitch_tenths: i16,
+    playback: &'static str,
+    track_key: String,
+    remote: bool,
+    connect_ready: bool,
+}
+
+/// Continuous frame profiler & state-transition tracker kept on `View`.
+#[derive(Default)]
+pub struct Telemetry {
+    win_start: f64,
+    last_seen_presented: u64,
+    last_seen_skipped: u64,
+    last_seen_desktop_uploads: u64,
+    win_presented: u64,
+    win_skipped: u64,
+    win_full_redraws: u64,
+    win_partial_redraws: u64,
+    win_upload_frames: u64,
+    win_anim_frames: u64,
+    win_desktop_uploads: u64,
+    win_gpu_sum: f64,
+    win_gpu_n: u64,
+    win_gpu_max: f32,
+    win_ui_sum: f64,
+    win_ui_n: u64,
+    win_ui_max: f32,
+    win_enc_sum: f64,
+    win_enc_n: u64,
+    win_enc_max: f32,
+    win_max_passes: u32,
+    win_max_glasses: u32,
+    win_redrawn_sum: f64,
+    win_captured_sum: f64,
+    last_window: Option<WindowSummary>,
+    last_periodic_log: f64,
+    total_full_redraws: u64,
+    total_partial_redraws: u64,
+    total_upload_frames: u64,
+    total_gpu_spikes: u64,
+    total_ui_spikes: u64,
+    total_enc_spikes: u64,
+    state: Option<LoggedState>,
+}
+
+impl Telemetry {
+    fn snapshot_current_window(&self, now: f64) -> WindowSummary {
+        let secs = (now - self.win_start).max(0.0);
+        let ui_avg = if self.win_ui_n > 0 {
+            (self.win_ui_sum / self.win_ui_n as f64) as f32
+        } else {
+            0.0
+        };
+        let enc_avg = if self.win_enc_n > 0 {
+            (self.win_enc_sum / self.win_enc_n as f64) as f32
+        } else {
+            0.0
+        };
+        let (gpu_avg, gpu_max) = if self.win_gpu_n > 0 {
+            (
+                Some((self.win_gpu_sum / self.win_gpu_n as f64) as f32),
+                Some(self.win_gpu_max),
+            )
+        } else {
+            (None, None)
+        };
+        let denom = self.win_presented.max(1) as f64;
+        WindowSummary {
+            secs,
+            presented: self.win_presented,
+            skipped: self.win_skipped,
+            full_redraws: self.win_full_redraws,
+            partial_redraws: self.win_partial_redraws,
+            upload_frames: self.win_upload_frames,
+            anim_frames: self.win_anim_frames,
+            desktop_uploads: self.win_desktop_uploads,
+            gpu_avg_ms: gpu_avg,
+            gpu_max_ms: gpu_max,
+            ui_avg_ms: ui_avg,
+            ui_max_ms: self.win_ui_max,
+            enc_avg_ms: enc_avg,
+            enc_max_ms: self.win_enc_max,
+            max_passes: self.win_max_passes,
+            max_glasses: self.win_max_glasses,
+            avg_redrawn_kpx: self.win_redrawn_sum / denom / 1000.0,
+            avg_captured_kpx: self.win_captured_sum / denom / 1000.0,
+        }
+    }
+
+    fn reset_window(&mut self, now: f64) {
+        self.win_start = now;
+        self.win_presented = 0;
+        self.win_skipped = 0;
+        self.win_full_redraws = 0;
+        self.win_partial_redraws = 0;
+        self.win_upload_frames = 0;
+        self.win_anim_frames = 0;
+        self.win_desktop_uploads = 0;
+        self.win_gpu_sum = 0.0;
+        self.win_gpu_n = 0;
+        self.win_gpu_max = 0.0;
+        self.win_ui_sum = 0.0;
+        self.win_ui_n = 0;
+        self.win_ui_max = 0.0;
+        self.win_enc_sum = 0.0;
+        self.win_enc_n = 0;
+        self.win_enc_max = 0.0;
+        self.win_max_passes = 0;
+        self.win_max_glasses = 0;
+        self.win_redrawn_sum = 0.0;
+        self.win_captured_sum = 0.0;
+    }
+
+    fn active_summary(&self, now: f64) -> WindowSummary {
+        let cur = self.snapshot_current_window(now);
+        if cur.secs >= 2.0 || self.last_window.is_none() {
+            cur
+        } else {
+            self.last_window.clone().unwrap_or(cur)
+        }
+    }
+}
 
 /// What each system has its own way to tell. `None` could not be read.
 struct System {
@@ -68,6 +278,44 @@ fn visual_effects(extra: &Extras) -> String {
     }
 }
 
+fn active_redraw_drivers(
+    ctx: &Context,
+    extra: &Extras,
+    audio: &PlayerState,
+    pane: Pane,
+    lyrics_open: bool,
+    expanded: bool,
+) -> String {
+    let playing = audio.playing && !audio.paused;
+    let mut drivers = Vec::new();
+    if extra.desktop.on {
+        drivers.push("desktop_glass");
+    }
+    if extra.moving_background && playing && ctx.input.focused {
+        drivers.push("moving_bg");
+    }
+    if (pane == Pane::Lyrics || lyrics_open || expanded) && playing {
+        drivers.push("lyrics_visible");
+    }
+    if !extra.eq_no_spectrum && playing && ctx.input.focused {
+        drivers.push("eq_spectrum");
+    }
+    if extra.canvas && playing && ctx.input.focused && (pane == Pane::Details || expanded) {
+        drivers.push("canvas");
+    }
+    if extra.stage_visualizer && playing && expanded && ctx.input.focused {
+        drivers.push("stage_visualizer");
+    }
+    if ctx.wants_repaint() {
+        drivers.push("ui_animating");
+    }
+    if drivers.is_empty() {
+        "none (idle)".into()
+    } else {
+        drivers.join(", ")
+    }
+}
+
 fn playback_state(audio: &PlayerState) -> &'static str {
     if audio.audio_loading {
         "loading"
@@ -77,6 +325,41 @@ fn playback_state(audio: &PlayerState) -> &'static str {
         "paused"
     } else {
         "idle"
+    }
+}
+
+fn window_desc(window: Option<&Window>) -> String {
+    known(window.map(|w| {
+        let state = if w.fullscreen().is_some() {
+            "full screen"
+        } else if w.is_maximized() {
+            "maximized"
+        } else {
+            "windowed"
+        };
+        format!("{}x{}, {state}", w.inner_size().width, w.inner_size().height)
+    }))
+}
+
+fn theme_label(extra: &Extras) -> String {
+    if extra.theme.is_empty() {
+        "default".into()
+    } else if crate::themes::find(&extra.theme).is_some() {
+        extra.theme.clone()
+    } else {
+        "custom".into()
+    }
+}
+
+fn track_source_label(uri: &str) -> &'static str {
+    if uri.is_empty() {
+        "none"
+    } else if crate::local_files::is_local_uri(uri) {
+        "local"
+    } else if uri.starts_with("spotify:episode:") {
+        "episode"
+    } else {
+        "spotify"
     }
 }
 
@@ -120,10 +403,7 @@ fn core_text(
     });
     line("Screen", format!("{}, system scale {}", known(monitor), known(window.map(|w| format!("{:.0}%", w.scale_factor() * 100.)))));
     let focus = if ctx.input.focused { "focused" } else { "unfocused" };
-    line("Window", format!("{}, {focus}", known(window.map(|w| {
-        let state = if w.fullscreen().is_some() { "full screen" } else if w.is_maximized() { "maximized" } else { "windowed" };
-        format!("{}x{}, {state}", w.inner_size().width, w.inner_size().height)
-    }))));
+    line("Window", format!("{}, {focus}", window_desc(window)));
     let mut preset = format!("{:?}, effective {:?}", extra.graphics, frame.gpu.quality);
     if extra.eco {
         preset.push_str(", eco");
@@ -147,12 +427,14 @@ fn core_text(
     line(
         "Render stats",
         format!(
-            "{} passes, {} shapes, {} glasses, redrawn {:.1} kpx, captured {:.1} kpx",
+            "{} passes, {} shapes, {} glasses, redrawn {:.1} kpx, captured {:.1} kpx (presented={}, skipped={})",
             frame.gpu.passes,
             frame.gpu.shapes,
             frame.gpu.glasses,
             frame.gpu.redrawn_px as f64 / 1000.0,
             frame.gpu.captured_px as f64 / 1000.0,
+            frame.frames_presented,
+            frame.frames_skipped,
         ),
     );
     line("Visual effects", visual_effects(extra));
@@ -173,10 +455,11 @@ fn core_text(
         audio_line.push_str(&format!(" ({} Hz)", audio.sample_rate));
     }
     audio_line.push_str(&format!(
-        ", shuffle {}, repeat {:?}, EQ {}, crossfade {}, normalize {}",
+        ", shuffle {}, repeat {:?}, EQ {}, pitch {:+.1} st, crossfade {}, normalize {}",
         if audio.shuffle { "on" } else { "off" },
         audio.repeat,
         if extra.eq_enabled { "on" } else { "off" },
+        extra.pitch_semitones,
         if extra.crossfade { "on" } else { "off" },
         if !extra.no_normalize { "on" } else { "off" },
     ));
@@ -185,14 +468,13 @@ fn core_text(
         Skin::Glass => "Liquid Glass",
         Skin::Spotify => "Mystify",
     };
-    let theme = if extra.theme.is_empty() { "default" } else if crate::themes::find(&extra.theme).is_some() { &extra.theme } else { "custom" };
-    line("Interface", format!("{skin}, theme {theme}"));
+    line("Interface", format!("{skin}, theme {}", theme_label(extra)));
     line("Extensions", format!("{} enabled", extra.extensions.len()));
     let minutes = ctx.time as u64 / 60;
     line("Uptime", format!("{} h {} min", minutes / 60, minutes % 60));
     line("Playback errors", format!("{} since the start, now {}", audio.error_serial, audio.error.as_deref().map_or("none", friendly)));
     if include_tail_logs {
-        let recent = crate::crash::recent_errors(5);
+        let recent = crate::crash::recent_errors(8);
         if !recent.is_empty() {
             line("Recent errors", recent.join(" ; "));
         }
@@ -237,22 +519,79 @@ impl Desk {
         format!("{used} / {} MiB limit", self.prefs.audio_cache_limit_mb)
     }
 
+    fn performance_profile_lines(&self, ctx: &Context, frame: &FrameInfo) -> Vec<String> {
+        let win = self.v.telemetry.active_summary(ctx.time);
+        let drivers = active_redraw_drivers(
+            ctx,
+            &self.extra,
+            &self.local,
+            self.v.pane,
+            self.v.lyrics_open,
+            self.v.expanded,
+        );
+        vec![
+            format!("- Rolling window: {}", win.format_short()),
+            format!(
+                "- Session totals: presented={}, skipped={}, full_redraws={}, partial_redraws={}, upload_frames={}, desktop_captures={}, spikes(gpu>=15ms / ui>=20ms / enc>=16ms)={}/{}/{}",
+                frame.frames_presented,
+                frame.frames_skipped,
+                self.v.telemetry.total_full_redraws,
+                self.v.telemetry.total_partial_redraws,
+                self.v.telemetry.total_upload_frames,
+                crate::desktop::upload_count(),
+                self.v.telemetry.total_gpu_spikes,
+                self.v.telemetry.total_ui_spikes,
+                self.v.telemetry.total_enc_spikes,
+            ),
+            format!("- Active redraw drivers: {drivers}"),
+        ]
+    }
+
     fn runtime_snapshot(&self, ctx: &Context, window: Option<&Window>, frame: &FrameInfo) -> String {
-        let win = known(window.map(|w| {
-            let state = if w.fullscreen().is_some() { "full screen" } else if w.is_maximized() { "maximized" } else { "windowed" };
-            format!("{}x{} {state}", w.inner_size().width, w.inner_size().height)
-        }));
         let gpu_last = known(frame.last.gpu_ms.map(|t| format!("{t:.1}ms")));
         let gpu_peak = known(frame.peak.gpu_ms.map(|t| format!("{t:.1}ms")));
         let format_info = if self.local.format_label.is_empty() { "none" } else { &self.local.format_label };
         let backend = if self.local.audio_backend.is_empty() { "none" } else { self.local.audio_backend };
+        let win_summary = self.v.telemetry.active_summary(ctx.time);
+        let drivers = active_redraw_drivers(
+            ctx,
+            &self.extra,
+            &self.local,
+            self.v.pane,
+            self.v.lyrics_open,
+            self.v.expanded,
+        );
         format!(
-            "GPU={} (sw={}) | preset={:?} effective={:?} eco={} | window={win} | last=ui:{:.1}ms enc:{:.1}ms gpu:{gpu_last} | peak2s=ui:{:.1}ms enc:{:.1}ms gpu:{gpu_peak} | render=passes:{} shapes:{} glasses:{} redrawn:{:.1}kpx captured:{:.1}kpx | effects=[{}] | audio=state:{} backend:{backend} format:{format_info} | {} | cache={}",
+            "GPU: {} (sw={})\n\
+             Graphics: preset={:?} effective={:?} eco={} reduce={} fps_limit={:?}\n\
+             Window: {} focused={}\n\
+             Frames: presented={} skipped={} full_redraws={} partial={} desktop_caps={} spikes(gpu/ui/enc)={}/{}/{}\n\
+             Recent 10s: {}\n\
+             Last frame: ui={:.1}ms enc={:.1}ms gpu={gpu_last} | peak2s: ui={:.1}ms enc={:.1}ms gpu={gpu_peak}\n\
+             Render: passes={} shapes={} glasses={} redrawn={:.1}kpx captured={:.1}kpx\n\
+             Effects: {}\n\
+             Active drivers: {}\n\
+             Audio: state={} backend={backend} format={format_info} ({} Hz) eq={} pitch={:+.1}st\n\
+             Session: {}\n\
+             Cache: {}",
             ctx.graphics,
             ctx.software_renderer(),
             self.extra.graphics,
             frame.gpu.quality,
             self.extra.eco,
+            self.extra.reduce,
+            self.extra.frame_limit(),
+            window_desc(window),
+            ctx.input.focused,
+            frame.frames_presented,
+            frame.frames_skipped,
+            self.v.telemetry.total_full_redraws,
+            self.v.telemetry.total_partial_redraws,
+            crate::desktop::upload_count(),
+            self.v.telemetry.total_gpu_spikes,
+            self.v.telemetry.total_ui_spikes,
+            self.v.telemetry.total_enc_spikes,
+            win_summary.format_short(),
             frame.last.ui_ms,
             frame.last.encode_ms,
             frame.peak.ui_ms,
@@ -263,7 +602,11 @@ impl Desk {
             frame.gpu.redrawn_px as f64 / 1000.0,
             frame.gpu.captured_px as f64 / 1000.0,
             visual_effects(&self.extra),
+            drivers,
             playback_state(&self.local),
+            self.local.sample_rate,
+            if self.extra.eq_enabled { "on" } else { "off" },
+            self.extra.pitch_semitones,
             self.session_summary(ctx),
             self.cache_summary(),
         )
@@ -281,9 +624,14 @@ impl Desk {
         out += &format!("- Session: {}\n", self.session_summary(ctx));
         out += &format!("- Cache: {}\n", self.cache_summary());
         if multiline_logs {
-            let errors = crate::crash::recent_errors(16);
+            out.push_str("\n## Performance Profile\n");
+            for line in self.performance_profile_lines(ctx, frame) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            let errors = crate::crash::recent_errors(32);
             if !errors.is_empty() {
-                out.push_str("\n## Recent Errors\n");
+                out.push_str(&format!("\n## Recent Errors ({})\n", errors.len()));
                 for err in errors {
                     out.push_str(&err);
                     out.push('\n');
@@ -291,13 +639,25 @@ impl Desk {
             }
             let events = crate::crash::recent_events(event_limit);
             if !events.is_empty() {
-                out.push_str("\n## Recent Events\n");
+                out.push_str(&format!("\n## Recent Events ({})\n", events.len()));
                 for ev in events {
                     out.push_str(&ev);
                     out.push('\n');
                 }
             }
+            out.push_str("\nNote: live session logs are also written continuously to `session.log` (previous run in `session-prev.log`).\n");
         } else {
+            let win = self.v.telemetry.active_summary(ctx.time);
+            out += &format!("- Performance (recent): {}\n", win.format_short());
+            let drivers = active_redraw_drivers(
+                ctx,
+                &self.extra,
+                &self.local,
+                self.v.pane,
+                self.v.lyrics_open,
+                self.v.expanded,
+            );
+            out += &format!("- Active redraw drivers: {drivers}\n");
             let events = crate::crash::recent_events(event_limit);
             if !events.is_empty() {
                 out += &format!("- Recent events: {}\n", events.join(" ; "));
@@ -306,34 +666,298 @@ impl Desk {
         out
     }
 
-    /// Updates lightweight runtime telemetry and handles Settings debug/log actions.
-    pub fn copy_debug_info(&mut self, ctx: &mut Context, window: Option<&Window>, frame: &FrameInfo) {
-        if ctx.time >= 3.0
-            && ctx.time - self.v.last_perf_log >= 10.0
-            && (frame.last.gpu_ms.is_some_and(|g| g >= 25.0)
-                || frame.last.ui_ms >= 25.0
-                || frame.last.encode_ms >= 20.0)
-        {
-            self.v.last_perf_log = ctx.time;
-            let gpu_ms = known(frame.last.gpu_ms.map(|t| format!("{t:.1}ms")));
+    fn record_state_transitions(&mut self, ctx: &Context, window: Option<&Window>, frame: &FrameInfo) {
+        let track_uri = self.local.now_playing.as_ref().map(|t| t.uri.as_str()).unwrap_or("");
+        let track_key = format!(
+            "{}:{}:{}",
+            track_source_label(track_uri),
+            self.local.playback_generation,
+            self.local.duration_ms / 1000
+        );
+        let cur = LoggedState {
+            focused: ctx.input.focused,
+            window_desc: window_desc(window),
+            pane: self.v.pane,
+            lyrics_open: self.v.lyrics_open,
+            expanded: self.v.expanded,
+            graphics: self.extra.graphics,
+            effective_quality: frame.gpu.quality,
+            fps_limit: self.extra.frame_limit(),
+            eco: self.extra.eco,
+            reduce: self.extra.reduce,
+            skin: self.extra.skin.unwrap_or_default(),
+            theme: theme_label(&self.extra),
+            desktop_on: self.extra.desktop.on,
+            desktop_blur: self.extra.desktop.blur,
+            desktop_dim: self.extra.desktop.dim,
+            moving_bg: self.extra.moving_background,
+            canvas: self.extra.canvas,
+            eq_enabled: self.extra.eq_enabled,
+            pitch_tenths: (self.extra.pitch_semitones * 10.0).round() as i16,
+            playback: playback_state(&self.local),
+            track_key,
+            remote: self.remote_target().is_some(),
+            connect_ready: self.v.connect.connected,
+        };
+        let Some(prev) = self.v.telemetry.state.as_ref() else {
+            self.v.telemetry.state = Some(cur);
+            return;
+        };
+        if prev == &cur {
+            return;
+        }
+        if prev.focused != cur.focused {
+            crate::crash::record("window", if cur.focused { "focused" } else { "unfocused" });
+        }
+        if prev.window_desc != cur.window_desc {
+            crate::crash::record("window", format!("geometry {}", cur.window_desc));
+        }
+        if prev.pane != cur.pane {
+            crate::crash::record("pane", format!("{:?} -> {:?}", prev.pane, cur.pane));
+        }
+        if prev.lyrics_open != cur.lyrics_open {
+            crate::crash::record("ui", format!("lyrics_page {} -> {}", prev.lyrics_open, cur.lyrics_open));
+        }
+        if prev.expanded != cur.expanded {
+            crate::crash::record("ui", format!("stage_expanded {} -> {}", prev.expanded, cur.expanded));
+        }
+        if prev.graphics != cur.graphics {
+            crate::crash::record("settings", format!("graphics {:?} -> {:?}", prev.graphics, cur.graphics));
+        }
+        if prev.effective_quality != cur.effective_quality {
+            crate::crash::record("gpu", format!("effective_quality {:?} -> {:?}", prev.effective_quality, cur.effective_quality));
+        }
+        if prev.fps_limit != cur.fps_limit {
+            crate::crash::record("settings", format!("fps_limit {:?} -> {:?}", prev.fps_limit, cur.fps_limit));
+        }
+        if prev.eco != cur.eco {
+            crate::crash::record("settings", format!("eco {} -> {}", prev.eco, cur.eco));
+        }
+        if prev.reduce != cur.reduce {
+            crate::crash::record("settings", format!("reduce_motion {} -> {}", prev.reduce, cur.reduce));
+        }
+        if prev.skin != cur.skin {
+            crate::crash::record("settings", format!("skin {:?} -> {:?}", prev.skin, cur.skin));
+        }
+        if prev.theme != cur.theme {
+            crate::crash::record("settings", format!("theme {} -> {}", prev.theme, cur.theme));
+        }
+        if prev.desktop_on != cur.desktop_on {
             crate::crash::record(
-                "perf",
+                "settings",
                 format!(
-                    "ui={:.1}ms enc={:.1}ms gpu={gpu_ms} passes={} glasses={} redrawn={:.1}kpx captured={:.1}kpx focused={} route={} pane={:?} quality={:?} playing={}",
-                    frame.last.ui_ms,
-                    frame.last.encode_ms,
-                    frame.gpu.passes,
-                    frame.gpu.glasses,
-                    frame.gpu.redrawn_px as f64 / 1000.0,
-                    frame.gpu.captured_px as f64 / 1000.0,
-                    ctx.input.focused,
-                    self.route.kind_label(),
-                    self.v.pane,
-                    frame.gpu.quality,
-                    self.local.playing && !self.local.paused,
+                    "desktop_glass {} -> {} (blur={}, dim={}%)",
+                    prev.desktop_on, cur.desktop_on, cur.desktop_blur, cur.desktop_dim
+                ),
+            );
+        } else if cur.desktop_on && (prev.desktop_blur != cur.desktop_blur || prev.desktop_dim != cur.desktop_dim) {
+            crate::crash::record(
+                "settings",
+                format!("desktop_glass blur={} dim={}%", cur.desktop_blur, cur.desktop_dim),
+            );
+        }
+        if prev.moving_bg != cur.moving_bg {
+            crate::crash::record("settings", format!("moving_bg {} -> {}", prev.moving_bg, cur.moving_bg));
+        }
+        if prev.canvas != cur.canvas {
+            crate::crash::record("settings", format!("canvas {} -> {}", prev.canvas, cur.canvas));
+        }
+        if prev.eq_enabled != cur.eq_enabled {
+            crate::crash::record("settings", format!("eq {} -> {}", prev.eq_enabled, cur.eq_enabled));
+        }
+        if prev.pitch_tenths != cur.pitch_tenths {
+            crate::crash::record(
+                "settings",
+                format!("pitch {:+.1}st -> {:+.1}st", prev.pitch_tenths as f32 / 10.0, cur.pitch_tenths as f32 / 10.0),
+            );
+        }
+        if prev.playback != cur.playback || prev.track_key != cur.track_key {
+            let fmt = if self.local.format_label.is_empty() { "unknown" } else { &self.local.format_label };
+            let backend = if self.local.audio_backend.is_empty() { "none" } else { self.local.audio_backend };
+            crate::crash::record(
+                "audio",
+                format!(
+                    "{} -> {} (source={}, format={}, {}Hz, backend={}, dur={}s)",
+                    prev.playback,
+                    cur.playback,
+                    track_source_label(track_uri),
+                    fmt,
+                    self.local.sample_rate,
+                    backend,
+                    self.local.duration_ms / 1000,
                 ),
             );
         }
+        if prev.remote != cur.remote {
+            crate::crash::record(
+                "connect",
+                if cur.remote { "target local -> remote" } else { "target remote -> local" },
+            );
+        }
+        if prev.connect_ready != cur.connect_ready {
+            crate::crash::record(
+                "connect",
+                if cur.connect_ready { "connected" } else { "disconnected" },
+            );
+        }
+        self.v.telemetry.state = Some(cur);
+    }
+
+    fn update_frame_profiler(&mut self, ctx: &Context, window: Option<&Window>, frame: &FrameInfo) {
+        let t = &mut self.v.telemetry;
+        if t.win_start == 0.0 {
+            t.win_start = ctx.time;
+            t.last_seen_presented = frame.frames_presented;
+            t.last_seen_skipped = frame.frames_skipped;
+            t.last_seen_desktop_uploads = crate::desktop::upload_count();
+        }
+
+        let dp = frame.frames_presented.saturating_sub(t.last_seen_presented);
+        let ds = frame.frames_skipped.saturating_sub(t.last_seen_skipped);
+        let cur_desktop_uploads = crate::desktop::upload_count();
+        let d_desk = cur_desktop_uploads.saturating_sub(t.last_seen_desktop_uploads);
+        t.last_seen_presented = frame.frames_presented;
+        t.last_seen_skipped = frame.frames_skipped;
+        t.last_seen_desktop_uploads = cur_desktop_uploads;
+
+        t.win_presented += dp;
+        t.win_skipped += ds;
+        t.win_desktop_uploads += d_desk;
+
+        if dp > 0 {
+            let win_px = window
+                .map(|w| w.inner_size().width as u64 * w.inner_size().height as u64)
+                .unwrap_or(0);
+            let is_full = win_px > 0 && frame.gpu.redrawn_px * 4 >= win_px * 3;
+            if is_full {
+                t.win_full_redraws += dp;
+                t.total_full_redraws += dp;
+            } else {
+                t.win_partial_redraws += dp;
+                t.total_partial_redraws += dp;
+            }
+            if frame.last_had_uploads {
+                t.win_upload_frames += dp;
+                t.total_upload_frames += dp;
+            }
+            if frame.last_requested_repaint {
+                t.win_anim_frames += dp;
+            }
+            t.win_ui_sum += frame.last.ui_ms as f64;
+            t.win_ui_n += 1;
+            t.win_ui_max = t.win_ui_max.max(frame.last.ui_ms);
+            t.win_enc_sum += frame.last.encode_ms as f64;
+            t.win_enc_n += 1;
+            t.win_enc_max = t.win_enc_max.max(frame.last.encode_ms);
+            if let Some(g) = frame.last.gpu_ms {
+                t.win_gpu_sum += g as f64;
+                t.win_gpu_n += 1;
+                t.win_gpu_max = t.win_gpu_max.max(g);
+            }
+            t.win_max_passes = t.win_max_passes.max(frame.gpu.passes);
+            t.win_max_glasses = t.win_max_glasses.max(frame.gpu.glasses);
+            t.win_redrawn_sum += frame.gpu.redrawn_px as f64 * dp as f64;
+            t.win_captured_sum += frame.gpu.captured_px as f64 * dp as f64;
+
+            let gpu_spike = frame.last.gpu_ms.is_some_and(|g| g >= 15.0);
+            let ui_spike = frame.last.ui_ms >= 20.0;
+            let enc_spike = frame.last.encode_ms >= 16.0;
+            if gpu_spike {
+                t.total_gpu_spikes += 1;
+            }
+            if ui_spike {
+                t.total_ui_spikes += 1;
+            }
+            if enc_spike {
+                t.total_enc_spikes += 1;
+            }
+            if ctx.time >= 3.0
+                && ctx.time - self.v.last_perf_log >= 8.0
+                && (gpu_spike || ui_spike || enc_spike)
+            {
+                self.v.last_perf_log = ctx.time;
+                let gpu_ms = known(frame.last.gpu_ms.map(|ms| format!("{ms:.1}ms")));
+                let drivers = active_redraw_drivers(
+                    ctx,
+                    &self.extra,
+                    &self.local,
+                    self.v.pane,
+                    self.v.lyrics_open,
+                    self.v.expanded,
+                );
+                crate::crash::record(
+                    "perf_spike",
+                    format!(
+                        "ui={:.1}ms enc={:.1}ms gpu={gpu_ms} passes={} glasses={} redrawn={:.1}kpx captured={:.1}kpx upload={} anim={} focused={} route={} pane={:?} quality={:?} playing={} drivers=[{drivers}]",
+                        frame.last.ui_ms,
+                        frame.last.encode_ms,
+                        frame.gpu.passes,
+                        frame.gpu.glasses,
+                        frame.gpu.redrawn_px as f64 / 1000.0,
+                        frame.gpu.captured_px as f64 / 1000.0,
+                        frame.last_had_uploads,
+                        frame.last_requested_repaint,
+                        ctx.input.focused,
+                        self.route.kind_label(),
+                        self.v.pane,
+                        frame.gpu.quality,
+                        self.local.playing && !self.local.paused,
+                    ),
+                );
+            }
+        }
+
+        // Roll over the 10-second profiling window and emit periodic / high-unfocused-FPS diagnostics.
+        if ctx.time - self.v.telemetry.win_start >= 10.0 {
+            let summary = self.v.telemetry.snapshot_current_window(ctx.time);
+            let drivers = active_redraw_drivers(
+                ctx,
+                &self.extra,
+                &self.local,
+                self.v.pane,
+                self.v.lyrics_open,
+                self.v.expanded,
+            );
+            let high_unfocused = !ctx.input.focused && summary.fps() >= 10.0;
+            let periodic_due =
+                summary.presented > 0 && ctx.time - self.v.telemetry.last_periodic_log >= 30.0;
+            if high_unfocused {
+                self.v.telemetry.last_periodic_log = ctx.time;
+                crate::crash::record(
+                    "perf_unfocused",
+                    format!(
+                        "{} | focused=false route={} pane={:?} quality={:?} playing={} drivers=[{drivers}]",
+                        summary.format_short(),
+                        self.route.kind_label(),
+                        self.v.pane,
+                        frame.gpu.quality,
+                        self.local.playing && !self.local.paused,
+                    ),
+                );
+            } else if periodic_due {
+                self.v.telemetry.last_periodic_log = ctx.time;
+                crate::crash::record(
+                    "perf_summary",
+                    format!(
+                        "{} | focused={} route={} pane={:?} quality={:?} playing={} drivers=[{drivers}]",
+                        summary.format_short(),
+                        ctx.input.focused,
+                        self.route.kind_label(),
+                        self.v.pane,
+                        frame.gpu.quality,
+                        self.local.playing && !self.local.paused,
+                    ),
+                );
+            }
+            self.v.telemetry.last_window = Some(summary);
+            self.v.telemetry.reset_window(ctx.time);
+        }
+    }
+
+    /// Updates lightweight runtime telemetry and handles Settings debug/log actions.
+    pub fn copy_debug_info(&mut self, ctx: &mut Context, window: Option<&Window>, frame: &FrameInfo) {
+        self.record_state_transitions(ctx, window, frame);
+        self.update_frame_profiler(ctx, window, frame);
 
         if self.v.last_snapshot_at == 0.0 || ctx.time - self.v.last_snapshot_at >= 5.0 {
             self.v.last_snapshot_at = ctx.time;
@@ -341,15 +965,15 @@ impl Desk {
         }
 
         if std::mem::take(&mut self.v.copy_debug_info) {
-            let clipboard = self.full_report(ctx, window, frame, 10, false);
-            let file_log = self.full_report(ctx, window, frame, 64, true);
+            let clipboard = self.full_report(ctx, window, frame, 16, false);
+            let file_log = self.full_report(ctx, window, frame, 128, true);
             let _ = crate::crash::write_debug_log(&file_log);
             ctx.copy_text(clipboard);
             ctx.toast(Some(Icon::Copy), crate::i18n::tr("Debug info copied"))
         }
 
         if std::mem::take(&mut self.v.open_logs_folder) {
-            let file_log = self.full_report(ctx, window, frame, 64, true);
+            let file_log = self.full_report(ctx, window, frame, 128, true);
             let _ = crate::crash::write_debug_log(&file_log);
             crate::crash::open_logs_folder();
         }
@@ -466,5 +1090,34 @@ mod tests {
         ] {
             assert!(text.contains(section), "missing {section} in\n{text}");
         }
+    }
+
+    #[test]
+    fn window_summary_reports_real_fps_and_gpu_stats() {
+        let s = WindowSummary {
+            secs: 10.0,
+            presented: 300,
+            skipped: 12,
+            full_redraws: 280,
+            partial_redraws: 20,
+            upload_frames: 150,
+            anim_frames: 30,
+            desktop_uploads: 145,
+            gpu_avg_ms: Some(2.4),
+            gpu_max_ms: Some(18.5),
+            ui_avg_ms: 0.6,
+            ui_max_ms: 2.1,
+            enc_avg_ms: 1.1,
+            enc_max_ms: 3.4,
+            max_passes: 5,
+            max_glasses: 19,
+            avg_redrawn_kpx: 950.3,
+            avg_captured_kpx: 564.7,
+        };
+        let line = s.format_short();
+        assert!(line.contains("30.0 rendered fps"), "{line}");
+        assert!(line.contains("280 full, 20 partial"), "{line}");
+        assert!(line.contains("desktop_caps=145"), "{line}");
+        assert!(line.contains("GPU avg 2.4 ms / max 18.5 ms"), "{line}");
     }
 }

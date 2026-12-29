@@ -550,7 +550,7 @@ impl Graphics {
         ctx.quality = match self {
             Self::Off => Quality::Low,
             _ if eco => Quality::Low,
-            Self::Maximum => Quality::Full,
+            Self::Maximum => Quality::Auto,
             Self::Medium => Quality::Reduced,
         };
         ctx.theme.reduce_motion = reduce || self == Self::Off;
@@ -571,7 +571,7 @@ impl Extras {
     }
 
     pub fn frame_limit(&self) -> FpsLimit {
-        self.fps_limit.unwrap_or(if self.graphics == Graphics::Medium {
+        self.fps_limit.unwrap_or(if self.graphics != Graphics::Maximum {
             FpsLimit::Fps60
         } else {
             FpsLimit::Adaptive
@@ -1132,12 +1132,6 @@ pub struct Extras {
         deserialize_with = "crate::equalizer::deserialize_effect_index"
     )]
     pub eq_effect: u8,
-    /// Real-time pitch shift in semitones (`-12.0..=12.0`).
-    #[serde(default)]
-    pub eq_pitch_semitones: f32,
-    /// When true, pitch shift resets back to 0 semitones on track change.
-    #[serde(default)]
-    pub eq_pitch_per_track: bool,
     /// Left/right stereo balance (`-1.0` full Left, `0.0` Center, `+1.0` full Right).
     #[serde(default)]
     pub eq_balance: f32,
@@ -1165,6 +1159,15 @@ pub struct Extras {
     pub eq_saved: Vec<(String, equalizer::Curve)>,
     pub eq_devices: HashMap<String, equalizer::Profile>,
     pub eq_name: Option<String>,
+    /// Real-time pitch shift in semitones (-12.0..=+12.0).
+    #[serde(default, alias = "eq_pitch_semitones")]
+    pub pitch_semitones: f32,
+    /// Show Minor (A) Camelot keys instead of Major (B) on the pitch piano UI.
+    #[serde(default)]
+    pub pitch_minor: bool,
+    /// When true, reset pitch shift back to 0 when the playing song changes.
+    #[serde(default, alias = "eq_pitch_per_track")]
+    pub pitch_current_only: bool,
     #[serde(default)]
     pub playlist_sort: HashMap<String, PlaylistSortSetting>,
     #[serde(default)]
@@ -1653,6 +1656,8 @@ pub struct View {
     pub open_logs_folder: bool,
     pub last_perf_log: f64,
     pub last_snapshot_at: f64,
+    pub last_playback_gen: u64,
+    pub telemetry: crate::debug_info::Telemetry,
     pub cache_bytes: Option<u64>,
     /// When the cache was last measured for Settings, in `Context::time`.
     pub cache_at: f64,

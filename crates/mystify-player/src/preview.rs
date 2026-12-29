@@ -182,7 +182,7 @@ impl Engine {
             Ok(Some(progress)) => {
                 if self.state.mix_preview != Some(progress) {
                     self.state.mix_preview = Some(progress);
-                    self.publish();
+                    self.publish_quiet();
                 }
                 true
             }

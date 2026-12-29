@@ -7,8 +7,9 @@
 
 use super::soap::{describe, http_client, UpnpDevice};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
-use std::collections::{BTreeMap, HashMap};
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use socket2::SockRef;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +22,50 @@ const SEARCH_TARGETS: [&str; 2] = [
     "urn:schemas-upnp-org:device:MediaRenderer:1",
     "urn:schemas-upnp-org:device:ZonePlayer:1",
 ];
+
+fn active_addresses() -> impl Iterator<Item = IpAddr> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|iface| iface.is_oper_up() && !iface.is_p2p())
+        .map(|iface| iface.ip())
+}
+
+/// A virtual switch can own the default multicast route even when the TV is on
+/// Ethernet or Wi-Fi. Try every distinct LAN address, tolerating adapter churn.
+fn on_ssdp_interfaces(
+    addresses: impl IntoIterator<Item = IpAddr>,
+    mut visit: impl FnMut(Ipv4Addr) -> std::io::Result<()>,
+) -> usize {
+    let mut seen = HashSet::new();
+    let mut used = 0;
+    for address in addresses {
+        let IpAddr::V4(ip) = address else { continue };
+        if (ip.is_private() || ip.is_link_local()) && seen.insert(ip) && visit(ip).is_ok() {
+            used += 1;
+        }
+    }
+    if used == 0 && visit(Ipv4Addr::UNSPECIFIED).is_ok() {
+        used = 1;
+    }
+    used
+}
+
+fn send_queries(sock: &UdpSocket) -> usize {
+    let requests = SEARCH_TARGETS.map(|st| format!(
+        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {st}\r\n\r\n"
+    ));
+    // Keep the wildcard bind so unicast replies from all adapters reach this
+    // socket. IP_MULTICAST_IF only selects the outgoing interface for each send.
+    let socket = SockRef::from(sock);
+    on_ssdp_interfaces(active_addresses(), |ip| {
+        socket.set_multicast_if_v4(&ip)?;
+        for request in &requests {
+            sock.send_to(request.as_bytes(), SSDP_ADDR)?;
+        }
+        Ok(())
+    })
+}
 
 fn extract_location(packet: &str) -> Option<String> {
     for line in packet.lines() {
@@ -76,15 +121,7 @@ pub fn search(
     let ssdp_stop_bg = ssdp_stop.clone();
     let ssdp_thread = std::thread::spawn(move || {
         let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else { return };
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
-        let send_queries = |s: &UdpSocket| {
-            for st in SEARCH_TARGETS {
-                let msg = format!(
-                    "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {st}\r\n\r\n"
-                );
-                let _ = s.send_to(msg.as_bytes(), SSDP_ADDR);
-            }
-        };
+        if sock.set_read_timeout(Some(Duration::from_millis(250))).is_err() { return }
         send_queries(&sock);
         let mut last_query = Instant::now();
         let mut buf = [0u8; 4096];
@@ -107,10 +144,10 @@ pub fn search(
     let notify_stop = ssdp_stop.clone();
     let notify_thread = std::thread::spawn(move || {
         let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 1900)) else { return };
-        if sock.join_multicast_v4(&Ipv4Addr::new(239, 255, 255, 250), &Ipv4Addr::UNSPECIFIED).is_err() {
+        if on_ssdp_interfaces(active_addresses(), |ip| sock.join_multicast_v4(SSDP_ADDR.ip(), &ip)) == 0 {
             return;
         }
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+        if sock.set_read_timeout(Some(Duration::from_millis(250))).is_err() { return }
         let mut buf = [0u8; 4096];
         while !notify_stop.load(Ordering::Relaxed) {
             if let Ok((n, _)) = sock.recv_from(&mut buf) {
@@ -201,7 +238,7 @@ pub fn search(
 
         let mut list: Vec<UpnpDevice> = found.values().cloned().collect();
         list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        if list != last_emitted {
+        if list != last_emitted && !stop.load(Ordering::Relaxed) {
             last_emitted = list.clone();
             on_change(list);
         }
@@ -221,6 +258,42 @@ pub fn search(
 mod tests {
     use super::*;
     use crate::cast::upnp::soap::resolve_coordinator;
+
+    #[test]
+    fn ssdp_tries_each_lan_even_when_the_default_switch_cannot_send() {
+        let switch = Ipv4Addr::new(172, 20, 0, 1);
+        let ethernet = Ipv4Addr::new(192, 168, 1, 5);
+        let wifi = Ipv4Addr::new(10, 0, 0, 2);
+        let link = Ipv4Addr::new(169, 254, 1, 2);
+        let mut visited = Vec::new();
+        let addresses = [
+            IpAddr::V4(switch), IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4(ethernet),
+            IpAddr::V4(wifi), IpAddr::V4(ethernet), IpAddr::V4(link),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ];
+        let used = on_ssdp_interfaces(addresses, |ip| {
+            visited.push(ip);
+            if ip == switch { return Err(std::io::ErrorKind::AddrNotAvailable.into()); }
+            Ok(())
+        });
+        assert_eq!(used, 3);
+        assert_eq!(visited, [switch, ethernet, wifi, link]);
+    }
+
+    #[test]
+    fn ssdp_falls_back_to_the_default_route_only_if_needed() {
+        let lan = Ipv4Addr::new(192, 168, 0, 10);
+        for addresses in [vec![], vec![IpAddr::V4(lan)]] {
+            let mut visited = Vec::new();
+            let used = on_ssdp_interfaces(addresses, |ip| {
+                visited.push(ip);
+                if ip == lan { return Err(std::io::ErrorKind::NotConnected.into()); }
+                Ok(())
+            });
+            assert_eq!(used, 1);
+            assert_eq!(visited.last(), Some(&Ipv4Addr::UNSPECIFIED));
+        }
+    }
 
     /// Live probe against your LAN Sonos / DLNA speakers.
     #[test]

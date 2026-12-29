@@ -129,7 +129,10 @@ impl Desk {
                 SleepChoice::EndOfTrack => self.set_sleep_end_of_track(ctx),
                 SleepChoice::Cancel => self.clear_sleep(Some(ctx)),
             },
-            Do::Radio { label, context, seed } => self.start_radio(ctx, label, context, seed),
+            Do::Radio { label, context, seed } => {
+                let selected = song.filter(|t| t.uri == context).cloned();
+                self.start_radio(ctx, label, context, seed, selected);
+            }
             Do::Discover(seed) => self.start_discover(ctx, seed),
             Do::BlockArtist { uri, name, blocked } => self.block_artist(ctx, uri, &name, blocked),
             Do::Credits(track) => self.open_credits(ctx, *track),
@@ -187,7 +190,14 @@ impl Desk {
         Some(song)
     }
 
-    fn start_radio(&mut self, ctx: &mut Context, label: String, context: String, seed: String) {
+    fn start_radio(
+        &mut self,
+        ctx: &mut Context,
+        label: String,
+        context: String,
+        seed: String,
+        selected: Option<Track>,
+    ) {
         let seed = if !seed.is_empty() {
             seed
         } else {
@@ -202,7 +212,7 @@ impl Desk {
         };
         self.v.radio_seq = self.v.radio_seq.wrapping_add(1);
         let request = self.v.radio_seq;
-        self.jobs.radio(label, context, seed, request);
+        self.jobs.radio(label, context, seed, selected, request);
         ctx.toast(Some(Icon::Music), tr("Starting radio…"));
     }
 

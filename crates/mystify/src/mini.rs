@@ -642,6 +642,14 @@ fn mini_lyrics_panel(ui:&mut Ui,a:Rect,snapshot:&Snapshot)->bool{
             }
             ui.space(tail);
         });
+        if synced && snapshot.playing {
+            let next = lines
+                .get(lines.partition_point(|line| line.start_ms <= now_ms))
+                .map(|line| line.start_ms.saturating_sub(now_ms).max(1));
+            if let Some(ms) = next {
+                ui.ctx.request_repaint_after(Duration::from_millis(ms.max(33)));
+            }
+        }
         if synced&&ui.ctx.time>=resume&&(last!=Some(n)||resume>0.){
             let y=(lead+heights[..n].iter().sum::<f32>()+(heights[n]-b.height())*0.5).max(0.);
             if last.is_none(){set_scroll_offset(ui,"mini-lyric-lines",vec2(0.,y));ui.ctx.request_repaint();}

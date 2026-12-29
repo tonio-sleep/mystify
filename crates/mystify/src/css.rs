@@ -452,7 +452,9 @@ pub fn open_folder(path: &Path) {
 
 /// Open a local file with the system default application.
 pub fn open_file(path: &Path) {
-    ensure_template(path);
+    if is_css_file(path) {
+        ensure_template(path);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;

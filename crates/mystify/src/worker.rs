@@ -76,9 +76,7 @@ pub enum Event {
     /// Spotify runs on the Cast device with this id, or it does not.
     CastStarted(String, Result<(), cast::Problem>),
     UpnpDevices(Vec<cast::upnp::soap::UpnpDevice>),
-    UpnpUpdate(upnp_cast::UpnpSnapshot),
-    UpnpError(String, String),
-    UpnpStopped(String),
+    UpnpStopped(u64, Option<String>),
     PictureShared(listening::picture::Shared),
     HistoryExported(Result<std::path::PathBuf, &'static str>),
     M3uExported(Result<std::path::PathBuf, &'static str>),
@@ -556,6 +554,15 @@ impl Jobs {
             j.send(Event::SearchMore(r, group, offset, data));
         });
     }
+    pub(crate) async fn cached_page(&self, r: &Route) -> Option<Page> {
+        let user = self.user.clone();
+        let route = r.clone();
+        tokio::task::spawn_blocking(move || page_cache::load(&user, &route))
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub(crate) async fn fetch(&self, r: &Route) -> Result<Page, SpotifyError> {
         #[cfg(feature = "lab")]
         if let Some(page) = lab::fixture::page(r).await {
@@ -912,13 +919,16 @@ impl Jobs {
     }
     pub fn start_upnp_session(
         &self,
+        session_id: u64,
         device: cast::upnp::soap::UpnpDevice,
-        cache: mystify_core::AudioCache,
         rx: tokio::sync::mpsc::UnboundedReceiver<upnp_cast::UpnpCmd>,
+        updates: mpsc::Sender<upnp_cast::UpnpSnapshot>,
     ) {
         let j = self.clone();
         tokio::spawn(async move {
-            upnp_cast::run_upnp_worker(j, device, cache, rx).await;
+            let result = upnp_cast::run_upnp_worker(&j, &device, rx, updates).await;
+            let error = result.err().map(|e| format!("{}: {e}", device.name));
+            j.send(Event::UpnpStopped(session_id, error));
         });
     }
     pub fn start_cast(&self, speaker: cast::Speaker) {
@@ -1007,10 +1017,33 @@ impl Jobs {
             let _ = save_recent_searches(&pf, &[uri]).await;
         });
     }
-    pub fn radio(&self, label: String, context: String, seed: String, request: u64) {
+    pub fn radio(
+        &self,
+        label: String,
+        context: String,
+        seed: String,
+        selected: Option<Track>,
+        request: u64,
+    ) {
         let j = self.clone();
         tokio::spawn(async move {
-            let result = j.similar(&context, seed).await.map_err(|_| tr("Couldn't start radio. Try again."));
+            let result = async {
+                let mut tracks = j.similar(&context, seed.clone()).await?;
+                if context.starts_with("spotify:track:") {
+                    let seed_uri = if seed.is_empty() {
+                        context.as_str()
+                    } else {
+                        seed.as_str()
+                    };
+                    if !radio_seed_first(&mut tracks, seed_uri, selected) {
+                        let fetched = j.tracks_of(&[seed_uri.to_owned()]).await.into_iter().next();
+                        radio_seed_first(&mut tracks, seed_uri, fetched);
+                    }
+                }
+                Ok::<_, SpotifyError>(tracks)
+            }
+            .await
+            .map_err(|_| tr("Couldn't start radio. Try again."));
             j.send(Event::Radio(label, context, request, result));
         });
     }
@@ -1256,6 +1289,21 @@ impl Jobs {
             j.send(Event::DownloadDone(uri, result));
         });
     }
+}
+
+/// Keep the selected song even if radio omits it or a metadata request would fail.
+/// Returns whether the seed is present, so the caller only fetches it when needed.
+fn radio_seed_first(tracks: &mut Vec<Track>, seed_uri: &str, selected: Option<Track>) -> bool {
+    let first = selected
+        .filter(|t| t.uri == seed_uri && t.is_playable())
+        .or_else(|| {
+            let pos = tracks.iter().position(|t| t.uri == seed_uri)?;
+            Some(tracks.remove(pos))
+        });
+    let Some(first) = first else { return false };
+    tracks.retain(|t| t.uri != seed_uri);
+    tracks.insert(0, first);
+    true
 }
 
 async fn wait_or_cancel<F: std::future::Future>(
@@ -1535,4 +1583,110 @@ fn a_shortened_playlist_is_not_taken_for_all_of_it() {
     assert!(all.complete && all.uris.contains("spotify:track:a") && all.updated == 1_700_000_000_000);
     assert!(!playlist_contents(&list(200)).unwrap().complete);
     assert!(playlist_contents(&serde_json::json!({})).is_none());
+}
+
+#[cfg(test)]
+mod radio_tests {
+    use super::*;
+
+    fn track(id: &str) -> Track {
+        Track {
+            uri: format!("spotify:track:{id}"),
+            title: id.into(),
+            playable: true,
+            ..Default::default()
+        }
+    }
+
+    fn titles(tracks: &[Track]) -> Vec<&str> {
+        tracks.iter().map(|t| t.title.as_str()).collect()
+    }
+
+    #[test]
+    fn selected_seed_omitted_from_radio_needs_no_metadata_fetch() {
+        let selected = track("seed");
+        let mut tracks = vec![track("a"), track("b")];
+        assert!(radio_seed_first(
+            &mut tracks,
+            "spotify:track:seed",
+            Some(selected)
+        ));
+        assert_eq!(titles(&tracks), ["seed", "a", "b"]);
+    }
+
+    #[test]
+    fn selected_seed_is_the_only_seed_and_preserves_recommendation_order() {
+        let mut selected = track("seed");
+        selected.title = "Selected song".into();
+        let mut tracks = vec![
+            track("a"),
+            track("seed"),
+            track("b"),
+            track("seed"),
+            track("a"),
+        ];
+        assert!(radio_seed_first(
+            &mut tracks,
+            "spotify:track:seed",
+            Some(selected)
+        ));
+        assert_eq!(titles(&tracks), ["Selected song", "a", "b", "a"]);
+    }
+
+    #[test]
+    fn returned_seed_is_moved_first_without_a_selection() {
+        for position in 0..=2 {
+            let mut tracks = vec![track("a"), track("b")];
+            tracks.insert(position, track("seed"));
+            tracks.push(track("seed"));
+            assert!(radio_seed_first(&mut tracks, "spotify:track:seed", None));
+            assert_eq!(titles(&tracks), ["seed", "a", "b"]);
+        }
+    }
+
+    #[test]
+    fn missing_seed_requests_a_fetch_then_accepts_the_fetched_seed() {
+        let mut tracks = vec![track("a"), track("b")];
+        assert!(!radio_seed_first(&mut tracks, "spotify:track:seed", None));
+        assert_eq!(titles(&tracks), ["a", "b"]);
+        assert!(radio_seed_first(
+            &mut tracks,
+            "spotify:track:seed",
+            Some(track("seed"))
+        ));
+        assert_eq!(titles(&tracks), ["seed", "a", "b"]);
+    }
+
+    #[test]
+    fn unrelated_or_unplayable_selection_is_not_used_as_the_seed() {
+        let mut unavailable = track("seed");
+        unavailable.playable = false;
+        for selected in [track("other"), unavailable] {
+            let mut tracks = vec![track("a"), track("b")];
+            assert!(!radio_seed_first(
+                &mut tracks,
+                "spotify:track:seed",
+                Some(selected.clone())
+            ));
+            assert_eq!(titles(&tracks), ["a", "b"]);
+            tracks.push(track("seed"));
+            assert!(radio_seed_first(
+                &mut tracks,
+                "spotify:track:seed",
+                Some(selected)
+            ));
+            assert_eq!(titles(&tracks), ["seed", "a", "b"]);
+        }
+    }
+
+    #[test]
+    fn empty_radio_keeps_the_selected_song() {
+        let mut tracks = Vec::new();
+        assert!(radio_seed_first(
+            &mut tracks,
+            "spotify:track:seed",
+            Some(track("seed"))
+        ));
+        assert_eq!(titles(&tracks), ["seed"]);
+    }
 }

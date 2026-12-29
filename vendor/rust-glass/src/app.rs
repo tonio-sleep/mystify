@@ -43,6 +43,16 @@ pub struct FrameInfo {
     pub last: FrameTimes,
     /// The slowest values of the frames in the last two seconds.
     pub peak: FrameTimes,
+    /// Total frames presented to the window surface since launch.
+    pub frames_presented: u64,
+    /// Total identical frames skipped without touching the GPU.
+    pub frames_skipped: u64,
+    /// Whether the most recent frame actually presented (`false` if skipped as identical).
+    pub last_presented: bool,
+    /// Whether the most recent frame uploaded images or streaming textures.
+    pub last_had_uploads: bool,
+    /// Whether UI requested an immediate next-frame repaint (active animation).
+    pub last_requested_repaint: bool,
 }
 
 /// Timings of one frame, or the largest of several. See [`FrameInfo`].
@@ -862,7 +872,8 @@ impl<A: App> Host<A> {
         self.info.ui_ms = smooth(self.info.ui_ms, ui_ms);
 
         // Presenting costs more than the interface does, so a frame like the last one is left out.
-        let news = !self.ctx.uploads.is_empty() || self.ctx.text.has_news();
+        let had_uploads = !self.ctx.uploads.is_empty();
+        let news = had_uploads || self.ctx.text.has_news();
         let mut same = false;
         if let Some(renderer) = &mut live.renderer {
             let data = self.ctx.paint.data.hash(if live.corner <= 0.0 { 0.0 } else { live.corner * ppp });
@@ -883,6 +894,8 @@ impl<A: App> Host<A> {
         let enc;
         if same {
             enc = Instant::now();
+            self.info.frames_skipped = self.info.frames_skipped.saturating_add(1);
+            self.info.last_presented = false;
         } else if let Some(renderer) = &mut live.renderer {
             use wgpu::CurrentSurfaceTexture as C;
             // Until it is shown, also when the surface has none to draw on now.
@@ -890,11 +903,13 @@ impl<A: App> Host<A> {
             let frame = match live.surface.get_current_texture() {
                 C::Success(t) => t,
                 C::Suboptimal(t) => {
+                    log::warn!("surface suboptimal, scheduling reconfigure");
                     // Use it now, reconfigure on the next frame.
                     live.config.width = 0;
                     t
                 }
                 C::Outdated | C::Lost => {
+                    log::warn!("surface outdated or lost, reconfiguring");
                     live.surface.configure(&live.gpu.device, &live.config);
                     self.redraw = true;
                     return;
@@ -917,6 +932,8 @@ impl<A: App> Host<A> {
             self.paced = live.config.present_mode != wgpu::PresentMode::Mailbox;
             self.present = false;
             self.shown = now;
+            self.info.frames_presented = self.info.frames_presented.saturating_add(1);
+            self.info.last_presented = true;
         } else {
             enc = Instant::now();
             #[cfg(windows)]
@@ -925,7 +942,11 @@ impl<A: App> Host<A> {
                 live.window.pre_present_notify();
                 crate::raster::present(&live.window, pixels, width, height);
             }
+            self.info.frames_presented = self.info.frames_presented.saturating_add(1);
+            self.info.last_presented = true;
         }
+        self.info.last_had_uploads = had_uploads;
+        self.info.last_requested_repaint = self.ctx.wants_repaint();
         let encode_ms = enc.elapsed().as_secs_f32() * 1000.0;
         self.info.encode_ms = smooth(self.info.encode_ms, encode_ms);
 

@@ -8,6 +8,7 @@ pub struct Preferences {
     mode: ShuffleMode,
     always_crossfade: bool,
     pub allow_fallback: bool,
+    pub no_auto_switch_output: bool,
     no_sleep_fade: bool,
     pub keep_queue: bool,
     pub remaining: bool,
@@ -94,8 +95,9 @@ fn upcoming_group_count(upcoming: &[UpcomingItem]) -> u8 {
 }
 
 impl Preferences {
-    pub fn configure_player(&mut self, player: &Player, _user: &str, _disabled: bool) {
+    pub fn configure_player(&mut self, player: &Player, _user: &str, disabled: bool) {
         player.send(PlayerCommand::SetSessionFile(None));
+        player.send(PlayerCommand::SetLocalHistory(!disabled));
         self.send_snoozes(player);
         player.send(PlayerCommand::SetShuffleMode(self.mode));
         player.send(PlayerCommand::SetSmartCrossfade(!self.always_crossfade));
@@ -162,10 +164,15 @@ impl Desk {
     pub fn tick_everyday(&mut self, ctx: &mut Context) {
         if self.local.output_lost_serial != self.v.everyday.output_loss {
             self.v.everyday.output_loss = self.local.output_lost_serial;
-            ctx.toast(
-                Some(Icon::VolumeX),
-                tr("Audio output disconnected. Choose an output before resuming."),
-            );
+            if self.extra.output.is_none() {
+                self.sync_to_default_output();
+            }
+            let message = if self.extra.output.is_some() {
+                tr("Audio output disconnected. Choose an output before resuming.")
+            } else {
+                tr("Audio output disconnected. Playback paused (toggle in Audio output).")
+            };
+            ctx.toast(Some(Icon::VolumeX), message);
         }
         if self
             .v
@@ -316,6 +323,28 @@ impl Desk {
         }
     }
 
+    pub fn auto_switch_output(&self) -> bool {
+        !self.extra.everyday.no_auto_switch_output
+    }
+
+    pub fn set_auto_switch_output(&mut self, on: bool) {
+        self.extra.everyday.no_auto_switch_output = !on;
+        if on && self.extra.output.is_none() {
+            self.sync_to_default_output();
+        }
+        self.save();
+    }
+
+    pub fn pause_on_disconnect(&self) -> bool {
+        !self.extra.everyday.allow_fallback
+    }
+
+    pub fn set_pause_on_disconnect(&mut self, on: bool) {
+        self.extra.everyday.allow_fallback = !on;
+        self.player.send(PlayerCommand::SetPauseOnDisconnect(on));
+        self.save();
+    }
+
     pub fn everyday_settings(&mut self, ui: &mut Ui) {
         self.settings_card(ui, "everyday", tr("Everyday listening"), tr("Shuffle, sleep timer and audio outputs"), |this, ui| {
             let choices = Self::shuffle_choices();
@@ -340,11 +369,14 @@ impl Desk {
                 this.extra.everyday.no_sleep_fade ^= true;
                 this.save();
             }
-            if this.setting_switch(ui, tr("Pause when the audio output disconnects"), !this.extra.everyday.allow_fallback) {
-                this.extra.everyday.allow_fallback ^= true;
-                this.player.send(PlayerCommand::SetPauseOnDisconnect(!this.extra.everyday.allow_fallback));
-                this.save();
+            if this.setting_switch(ui, tr("Automatically switch to new audio output"), this.auto_switch_output()) {
+                this.set_auto_switch_output(!this.auto_switch_output());
             }
+            settings::setting_hint(ui, tr("Switch automatically when a new audio output connects or the system default changes. Turn off to stay on the currently playing output."));
+            if this.setting_switch(ui, tr("Pause when the audio output disconnects"), this.pause_on_disconnect()) {
+                this.set_pause_on_disconnect(!this.pause_on_disconnect());
+            }
+            settings::setting_hint(ui, tr("Pause playback when your active output unplugs or disconnects (like Bluetooth headphones). Turn off to continue on the next available output."));
             settings::setting_hint(ui, tr("Each output remembers its volume, normalization and equalizer settings."));
             let stamp = now();
             let mut active: Vec<_> = this.extra.everyday.snoozes.iter().filter(|(_, (_, until))| *until > stamp).collect();

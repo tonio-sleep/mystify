@@ -455,23 +455,30 @@ impl Desk {
     }
 
     pub fn nudge_pitch(&mut self, ctx: &mut Context, delta: f32) {
-        let next = (self.extra.eq_pitch_semitones.round() + delta).clamp(-12., 12.);
-        if (next - self.extra.eq_pitch_semitones).abs() > 0.01 {
-            self.extra.eq_pitch_semitones = next;
+        let next = (self.extra.pitch_semitones_sanitized().round() + delta).clamp(-12., 12.);
+        if (next - self.extra.pitch_semitones).abs() > 0.01 {
+            self.extra.pitch_semitones = next;
             self.player.equalizer().configure(self.extra.eq_config());
             self.save();
         }
-        ctx.toast(Some(Icon::Sliders), format!("{} · {}", tr("Pitch"), equalizer::pitch_key_label(self.extra.eq_pitch_semitones)));
+        let st = self.extra.pitch_semitones_sanitized();
+        ctx.toast(
+            Some(Icon::Sliders),
+            format!("{} · {} st ({})", tr("Pitch"), equalizer::signed(st), equalizer::pitch_key_label(st, self.extra.pitch_minor)),
+        );
         ctx.request_repaint();
     }
 
     pub fn reset_pitch(&mut self, ctx: &mut Context) {
-        if self.extra.eq_pitch_semitones.abs() > 0.01 {
-            self.extra.eq_pitch_semitones = 0.;
+        if self.extra.pitch_semitones.abs() > 0.01 {
+            self.extra.pitch_semitones = 0.;
             self.player.equalizer().configure(self.extra.eq_config());
             self.save();
         }
-        ctx.toast(Some(Icon::Sliders), format!("{} · {}", tr("Pitch"), equalizer::pitch_key_label(0.)));
+        ctx.toast(
+            Some(Icon::Sliders),
+            format!("{} · 0 st ({})", tr("Pitch"), equalizer::pitch_key_label(0., self.extra.pitch_minor)),
+        );
         ctx.request_repaint();
     }
     fn remote_volume_locked(&self) -> bool {

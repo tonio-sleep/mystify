@@ -5,7 +5,7 @@
 //! For generic DLNA renderers, playback uses `SetAVTransportURI` + `SetNextAVTransportURI`.
 
 use super::soap::{
-    http_client, resolve_coordinator, soap_action, UpnpDevice, AV_TRANSPORT,
+    http_client, resolve_coordinator, soap_action, UpnpDevice, XmlNode, AV_TRANSPORT,
     GROUP_RENDERING_CONTROL, RENDERING_CONTROL,
 };
 use super::xml::{build_didl, format_timestamp, parse_timestamp, TrackMeta};
@@ -15,9 +15,39 @@ use std::net::Ipv4Addr;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TransportState {
     pub state: String,
-    pub position_secs: f64,
+    pub error_occurred: bool,
+    /// A missing RelTime is not evidence that playback jumped back to zero.
+    pub position_secs: Option<f64>,
     pub duration_secs: f64,
     pub current_uri: String,
+}
+
+impl TransportState {
+    fn from_transport_info(info: &XmlNode) -> Self {
+        Self {
+            state: info
+                .first_text("CurrentTransportState")
+                .unwrap_or_default()
+                .to_string(),
+            error_occurred: info
+                .first_text("CurrentTransportStatus")
+                .is_some_and(|s| s.eq_ignore_ascii_case("ERROR_OCCURRED")),
+            ..Self::default()
+        }
+    }
+
+    fn set_position_info(&mut self, info: &XmlNode) {
+        self.position_secs = info
+            .first_text("RelTime")
+            .and_then(parse_timestamp)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        self.duration_secs = info
+            .first_text("TrackDuration")
+            .and_then(parse_timestamp)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        self.current_uri = info.first_text("TrackURI").unwrap_or("").to_string();
+    }
 }
 
 pub struct UpnpController {
@@ -29,6 +59,45 @@ pub struct UpnpController {
 }
 
 impl UpnpController {
+    /// An offline renderer for exercising the full local media path in tests.
+    #[cfg(test)]
+    pub(super) fn loopback(model: &str) -> Self {
+        Self {
+            client: http_client(),
+            device: UpnpDevice {
+                id: "test".into(),
+                uuid: String::new(),
+                name: "Test speaker".into(),
+                model: model.into(),
+                host: Ipv4Addr::LOCALHOST,
+                sonos: false,
+                group_members: 1,
+                location: String::new(),
+                services: Default::default(),
+            },
+            local_ip: Ipv4Addr::LOCALHOST,
+            sonos_queue_id: 0,
+            queue_owned: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_renderer(model: &str, endpoint: std::net::SocketAddr) -> Self {
+        use super::soap::UpnpService;
+        let mut controller = Self::loopback(model);
+        // Route the private test URL to a loopback fixture, keeping LAN validation intact.
+        assert!(endpoint.ip().is_loopback());
+        controller.client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(format!("http://{endpoint}")).unwrap())
+            .timeout(std::time::Duration::from_secs(2))
+            .build().unwrap();
+        controller.device.services.insert("AVTransport".into(), UpnpService {
+            service_type: AV_TRANSPORT.into(),
+            control_url: "http://192.168.1.45/AVTransport".into(),
+        });
+        controller
+    }
+
     /// Connects to `device` (resolving the Sonos group coordinator if grouped).
     pub async fn connect(device: &UpnpDevice) -> Result<Self, String> {
         let client = http_client();
@@ -211,6 +280,30 @@ impl UpnpController {
         Ok(())
     }
 
+    /// The UA46D6600 rejects SetAVTransportURI with 705 while a song plays.
+    /// Stop only the transport: the next MP3 is already on the same HTTP server.
+    pub(super) async fn stop_for_replacement(&mut self) -> Result<(), String> {
+        use tokio::time::{sleep, timeout, Duration};
+        let stop = self.stop().await;
+        let idle = timeout(Duration::from_secs(2), async {
+            loop {
+                let info = self.av("GetTransportInfo", &[]).await.ok()?;
+                let state = info.first_text("CurrentTransportState")?;
+                if matches!(state, "STOPPED" | "NO_MEDIA_PRESENT") {
+                    return Some(());
+                }
+                sleep(Duration::from_millis(120)).await;
+            }
+        }).await;
+        match idle {
+            // An already idle renderer may reject a redundant Stop at track end.
+            Ok(Some(())) => Ok(()),
+            // Use the command result when GetTransportInfo is unsupported.
+            Ok(None) => stop,
+            Err(_) => stop.and(Err("Stop failed: the TV did not release the previous track in time".into())),
+        }
+    }
+
     pub async fn set_volume(&self, percent: u8) -> Result<(), String> {
         let val = percent.min(100).to_string();
         self.rc("SetVolume", &[("DesiredVolume", &val)]).await?;
@@ -228,21 +321,59 @@ impl UpnpController {
 
     pub async fn poll_state(&self) -> Result<TransportState, String> {
         let tinfo = self.av("GetTransportInfo", &[]).await?;
-        let pinfo = self.av("GetPositionInfo", &[]).await?;
-        Ok(TransportState {
-            state: tinfo
-                .first_text("CurrentTransportState")
-                .unwrap_or("STOPPED")
-                .to_string(),
-            position_secs: pinfo
-                .first_text("RelTime")
-                .and_then(parse_timestamp)
-                .unwrap_or(0.0),
-            duration_secs: pinfo
-                .first_text("TrackDuration")
-                .and_then(parse_timestamp)
-                .unwrap_or(0.0),
-            current_uri: pinfo.first_text("TrackURI").unwrap_or("").to_string(),
-        })
+        let mut state = TransportState::from_transport_info(&tinfo);
+        // Once the receiver has unloaded the track it can reject GetPositionInfo.
+        // The transport response alone is enough to report the end or an error.
+        if !state.error_occurred && !matches!(state.state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
+            // Some renderers support transport state but not position queries.
+            if let Ok(info) = self.av("GetPositionInfo", &[]).await {
+                state.set_position_info(&info);
+            }
+        }
+        Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cast::upnp::soap::parse_xml;
+
+    #[test]
+    fn transport_error_survives_without_position_info() {
+        let info = parse_xml(
+            r#"<GetTransportInfoResponse>
+                <CurrentTransportState>STOPPED</CurrentTransportState>
+                <CurrentTransportStatus>ERROR_OCCURRED</CurrentTransportStatus>
+            </GetTransportInfoResponse>"#,
+        )
+        .unwrap();
+        let state = TransportState::from_transport_info(&info);
+        assert!(state.error_occurred);
+        assert_eq!(state.state, "STOPPED");
+        assert_eq!(state.position_secs, None);
+    }
+
+    #[test]
+    fn partial_position_info_keeps_playback_state_and_valid_fields() {
+        let info = parse_xml("<CurrentTransportState>PLAYING</CurrentTransportState>").unwrap();
+        let mut state = TransportState::from_transport_info(&info);
+        let position = parse_xml(
+            r#"<GetPositionInfoResponse>
+                <TrackDuration>NOT_IMPLEMENTED</TrackDuration>
+                <RelTime>0:01:02.500</RelTime>
+            </GetPositionInfoResponse>"#,
+        )
+        .unwrap();
+        state.set_position_info(&position);
+        assert!(!state.error_occurred);
+        assert_eq!(state.state, "PLAYING");
+        assert_eq!(state.position_secs, Some(62.5));
+        assert_eq!(state.duration_secs, 0.0);
+        assert!(state.current_uri.is_empty());
+        state.set_position_info(&parse_xml("<RelTime>NOT_IMPLEMENTED</RelTime>").unwrap());
+        assert_eq!(state.position_secs, None);
+        state.set_position_info(&parse_xml("<RelTime>0:00:00</RelTime>").unwrap());
+        assert_eq!(state.position_secs, Some(0.0));
     }
 }

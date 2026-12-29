@@ -166,6 +166,12 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("no graphics device: {e}"))?;
+        device.on_uncaptured_error(Arc::new(|err| {
+            log::error!("wgpu uncaptured error: {err}");
+        }));
+        device.set_device_lost_callback(|reason, msg| {
+            log::error!("wgpu device lost ({reason:?}): {msg}");
+        });
         Ok(Self { instance, adapter, device, queue })
     }
 
@@ -213,7 +219,7 @@ pub enum Quality {
 
 impl Quality {
     /// GPU time per frame above which [`Quality::Auto`] steps down.
-    pub const AUTO_BUDGET_MS: f32 = 14.0;
+    pub const AUTO_BUDGET_MS: f32 = 10.0;
 
     fn step(self) -> u32 {
         match self {
@@ -1427,14 +1433,17 @@ impl Renderer {
             view_formats: &[],
         });
         self.write_texture(&t, 0, 0, 0, w, h, 4, rgba);
-        // Smaller versions, so scaled down images stay smooth.
+        // Smaller versions, so scaled down images stay smooth. Reuse two scratch buffers
+        // instead of allocating a new Vec per mip level.
         let (mut lw, mut lh) = (w, h);
-        let mut level: Vec<u8> = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        let mut next: Vec<u8> = Vec::new();
         for m in 1..levels {
-            let src: &[u8] = if m == 1 { rgba } else { &level };
-            let (nw, nh, next) = halve(src, lw, lh);
+            let src: &[u8] = if m == 1 { rgba } else { &cur };
+            let (nw, nh) = halve_into(src, lw, lh, &mut next);
             self.write_texture(&t, m, 0, 0, nw, nh, 4, &next);
-            (lw, lh, level) = (nw, nh, next);
+            (lw, lh) = (nw, nh);
+            std::mem::swap(&mut cur, &mut next);
         }
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("image"),
@@ -1859,7 +1868,7 @@ impl Renderer {
                 // A frame that redrew a small part says little about the rest.
                 if self.quality == Quality::Auto && t.large && self.auto.feed(ms) {
                     self.damage.valid = false;
-                    log::debug!("quality step {} after a frame of {ms:.1} ms", self.auto.step);
+                    log::info!("gpu quality step {} after {:.1} ms frame", self.auto.step, ms);
                 }
             }
             t.read.unmap();
@@ -2409,20 +2418,38 @@ impl Renderer {
     }
 }
 
-/// Box filtered half size image.
-fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+/// Box filtered half size image into a reusable scratch buffer.
+fn halve_into(src: &[u8], w: u32, h: u32, out: &mut Vec<u8>) -> (u32, u32) {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-    let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+    out.clear();
+    out.reserve((nw * nh * 4) as usize);
+    let w_max = w - 1;
+    let h_max = h - 1;
     for y in 0..nh {
+        let y0 = (y * 2).min(h_max);
+        let y1 = (y0 + 1).min(h_max);
+        let row0 = (y0 * w * 4) as usize;
+        let row1 = (y1 * w * 4) as usize;
         for x in 0..nw {
-            let (x0, y0) = ((x * 2).min(w - 1), (y * 2).min(h - 1));
-            let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+            let x0 = ((x * 2).min(w_max) * 4) as usize;
+            let x1 = (((x * 2) + 1).min(w_max) * 4) as usize;
             for c in 0..4 {
-                let at = |x: u32, y: u32| src[((y * w + x) * 4 + c) as usize] as u32;
-                out.push(((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4) as u8);
+                let sum = src[row0 + x0 + c] as u32
+                    + src[row0 + x1 + c] as u32
+                    + src[row1 + x0 + c] as u32
+                    + src[row1 + x1 + c] as u32
+                    + 2;
+                out.push((sum >> 2) as u8);
             }
         }
     }
+    (nw, nh)
+}
+
+#[cfg(test)]
+fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let mut out = Vec::new();
+    let (nw, nh) = halve_into(src, w, h, &mut out);
     (nw, nh, out)
 }
 

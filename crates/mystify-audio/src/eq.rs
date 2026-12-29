@@ -6,13 +6,12 @@ use std::sync::{Arc, Mutex};
 pub const EQ_BANDS: usize = 6;
 pub const EQ_FREQUENCIES: [f32; EQ_BANDS] = [60., 150., 400., 1000., 2400., 15000.];
 pub const EQ_MAX_DB: f32 = 6.;
+pub const PITCH_MAX_SEMITONES: f32 = 12.;
 pub const PRO_FREQ: [f32; 12] = [
     30., 60., 95., 150., 250., 400., 630., 1000., 2400., 4800., 8000., 15000.,
 ];
 pub const BASIC: [usize; 6] = [1, 3, 5, 7, 8, 11];
 const Q: f64 = 1.15;
-
-pub const PITCH_MAX_SEMITONES: f32 = 12.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EqEffect {
@@ -105,8 +104,10 @@ pub struct EqConfig {
     /// None enables automatic headroom. Some(0) leaves the level unchanged.
     pub preamp: Option<f32>,
     pub effect: EqEffect,
-    /// Real-time pitch shift in semitones (`-12.0..=12.0`). `0.0` is bit-transparent bypass.
+    /// Real-time pitch shift in semitones (-12.0..=+12.0). Runs independently of EQ bands; 0.0 is bit-transparent bypass.
     pub pitch_semitones: f32,
+    /// When true, pitch shift resets back to 0 on the next track transition.
+    pub pitch_current_only: bool,
     /// Stereo left/right balance (`-1.0` full Left, `0.0` Center, `+1.0` full Right).
     pub balance: f32,
     /// Stereo width (`0.0` Mono, `1.0` Natural stereo, `2.0` Extra wide).
@@ -125,6 +126,7 @@ impl Default for EqConfig {
             preamp: None,
             effect: EqEffect::None,
             pitch_semitones: 0.,
+            pitch_current_only: false,
             balance: 0.,
             stereo_width: 1.,
             crossfeed: 0.,
@@ -261,6 +263,20 @@ impl EqShared {
     pub fn preamp_db(&self) -> f32 {
         self.settings.lock().unwrap_or_else(|e| e.into_inner()).1
     }
+    pub fn pitch_semitones(&self) -> f32 {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).0.pitch_semitones
+    }
+    /// Resets pitch shift to 0 when `pitch_current_only` is active. Returns true if changed.
+    pub fn reset_pitch_if_current_only(&self) -> bool {
+        let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.pitch_current_only && guard.0.pitch_semitones.abs() >= 0.001 {
+            guard.0.pitch_semitones = 0.0;
+            self.version.fetch_add(1, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
     /// Brings every song to this loudness in LUFS. `None` plays them as they are.
     pub fn set_level(&self, lufs: Option<f32>) {
         self.level.store(lufs.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
@@ -384,30 +400,6 @@ impl DelayLine {
         let frac = p - p.floor();
         self.buf[i0] + (self.buf[i1] - self.buf[i0]) * frac
     }
-    /// Catmull-Rom cubic interpolation for clean, low-aliasing pitch shifting.
-    #[inline]
-    fn read_cubic(&self, delay: f32) -> f32 {
-        let len = self.buf.len();
-        let delay = delay.clamp(2., (len - 3) as f32);
-        let mut p = self.pos as f32 - delay;
-        while p < 0. {
-            p += len as f32;
-        }
-        let i1 = (p.floor() as usize) % len;
-        let t = p - p.floor();
-        let i0 = (i1 + len - 1) % len;
-        let i2 = (i1 + 1) % len;
-        let i3 = (i1 + 2) % len;
-        let y0 = self.buf[i0];
-        let y1 = self.buf[i1];
-        let y2 = self.buf[i2];
-        let y3 = self.buf[i3];
-        let c0 = y1;
-        let c1 = 0.5 * (y2 - y0);
-        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-        ((c3 * t + c2) * t + c1) * t + c0
-    }
     #[inline]
     fn write(&mut self, x: f32) {
         self.buf[self.pos] = x;
@@ -421,7 +413,6 @@ struct EffectChannel {
     chorus: DelayLine,
     reverb: [DelayLine; 3],
     hall: [DelayLine; 4],
-    pitch: DelayLine,
     hold_n: u32,
     hold_v: f32,
     night_env: f32,
@@ -612,6 +603,112 @@ impl SoftLimiter {
     }
 }
 
+/// Stereo-linked dual-grain Hann-windowed real-time pitch shifter.
+/// At 0 semitones this is bypassed completely with zero latency and zero CPU.
+struct PitchShifter {
+    buf: Vec<Vec<f32>>,
+    write: usize,
+    window: usize,
+    phase: f64,
+    current_semitones: f32,
+    target_semitones: f32,
+    mix: f32,
+    ramp: f32,
+    smooth: f32,
+}
+
+impl PitchShifter {
+    fn new(fs: f32, channels: usize, semitones: f32) -> Self {
+        let window = ((fs * 0.042).round() as usize).clamp(512, 4096);
+        let buf_len = (window * 2 + 16).next_power_of_two();
+        let active = semitones.abs() >= 0.01;
+        Self {
+            buf: vec![vec![0.; buf_len]; channels.max(1)],
+            write: 0,
+            window,
+            phase: 0.,
+            current_semitones: semitones,
+            target_semitones: semitones,
+            mix: if active { 1. } else { 0. },
+            ramp: 1. - (-1. / (0.025 * fs)).exp(),
+            smooth: 1. - (-1. / (0.030 * fs)).exp(),
+        }
+    }
+
+    fn set_semitones(&mut self, semitones: f32) {
+        self.target_semitones = finite(semitones).clamp(-PITCH_MAX_SEMITONES, PITCH_MAX_SEMITONES);
+    }
+
+    fn clear(&mut self) {
+        for ch in &mut self.buf {
+            ch.fill(0.);
+        }
+        self.write = 0;
+        self.phase = 0.;
+    }
+
+    #[inline]
+    fn sample_linear(ch: &[f32], mask: usize, write: usize, delay: f64) -> f32 {
+        let d = delay.max(1.0);
+        let i0 = d.floor() as usize;
+        let frac = (d - i0 as f64) as f32;
+        let a = ch[write.wrapping_sub(i0) & mask];
+        let b = ch[write.wrapping_sub(i0 + 1) & mask];
+        a + (b - a) * frac
+    }
+
+    #[inline]
+    fn process_frame(&mut self, frame: &mut [f32]) {
+        let want_active = self.target_semitones.abs() >= 0.01;
+        let target_mix = if want_active { 1. } else { 0. };
+        if !want_active && self.mix < 0.0005 {
+            if self.mix > 0. {
+                self.mix = 0.;
+                self.current_semitones = 0.;
+                self.clear();
+            }
+            return;
+        }
+        let ds = self.target_semitones - self.current_semitones;
+        self.current_semitones = if ds.abs() < 0.001 {
+            self.target_semitones
+        } else {
+            self.current_semitones + ds * self.smooth
+        };
+        let dm = target_mix - self.mix;
+        self.mix = if dm.abs() < 0.0005 {
+            target_mix
+        } else {
+            self.mix + dm * self.ramp
+        };
+
+        let ratio = 2f64.powf(self.current_semitones as f64 / 12.0);
+        let w = self.window as f64;
+        // Phase advances proportionally to (1 - ratio) / window so two 180-deg-offset grains
+        // sweep delay continuously across [2, window + 2] without clicks.
+        self.phase = (self.phase + (1.0 - ratio) / w).rem_euclid(1.0);
+        let p0 = self.phase;
+        let p1 = (p0 + 0.5).rem_euclid(1.0);
+        let d0 = 2.0 + p0 * w;
+        let d1 = 2.0 + p1 * w;
+        // Raised-cosine (Hann) crossfade: g0 + g1 == 1.0 everywhere.
+        let g0 = (0.5 * (1.0 - (std::f64::consts::TAU * p0).cos())) as f32;
+        let g1 = 1.0 - g0;
+
+        let mask = self.buf[0].len() - 1;
+        let write = self.write;
+        for (c, sample) in frame.iter_mut().enumerate() {
+            let Some(ch) = self.buf.get_mut(c) else { continue };
+            let dry = *sample;
+            ch[write] = dry;
+            let wet = Self::sample_linear(ch, mask, write, d0) * g0
+                + Self::sample_linear(ch, mask, write, d1) * g1;
+            *sample = dry + (wet - dry) * self.mix;
+        }
+        self.write = (write + 1) & mask;
+    }
+}
+
 pub(crate) struct EqRuntime {
     shared: Arc<EqShared>,
     version: u64,
@@ -636,11 +733,7 @@ pub(crate) struct EqRuntime {
     fx_coeffs: [Biquad; 4],
     fx_channels: Vec<EffectChannel>,
     lofi_period: u32,
-    pitch_window: f32,
-    target_pitch: f32,
-    cur_pitch: f32,
-    pitch_mix: f32,
-    pitch_phase: f64,
+    pitch: PitchShifter,
     target_balance: f32,
     cur_balance: f32,
     target_width: f32,
@@ -751,14 +844,10 @@ impl AmbientSynth {
     }
 }
 
-fn pitch_window_samples(fs: f32) -> usize {
-    ((fs * 0.046).round() as usize).clamp(512, 8192)
-}
 fn make_fx_channels(fs: f32, channels: usize) -> Vec<EffectChannel> {
     let echo_len = (fs * 0.30).ceil() as usize + 4;
     let chorus_len = (fs * 0.035).ceil() as usize + 4;
     let rev_len = |ms: f32| (fs * ms / 1000.).ceil() as usize + 4;
-    let pitch_len = pitch_window_samples(fs) + 32;
     (0..channels.max(1))
         .map(|c| EffectChannel {
             states: [State::default(); 4],
@@ -775,7 +864,6 @@ fn make_fx_channels(fs: f32, channels: usize) -> Vec<EffectChannel> {
                 DelayLine::new(rev_len(61.3 + c as f32 * 1.7)),
                 DelayLine::new(rev_len(71.9 + c as f32 * 2.9)),
             ],
-            pitch: DelayLine::new(pitch_len),
             hold_n: 0,
             hold_v: 0.,
             night_env: 0.,
@@ -809,7 +897,6 @@ impl EqRuntime {
         };
         let active_effect = wanted_effect;
         let effect_mix = if active_effect == EqEffect::None { 0. } else { 1. };
-        let pitch_mix = if cfg.pitch_semitones.abs() > 0.01 { 1. } else { 0. };
         let crossfeed_delay_samples = (fs * 0.00028).clamp(1., 64.);
         let crossfeed_buf = crossfeed_delay_samples.ceil() as usize + 8;
         let crossfeed_alpha = 1. - (-std::f32::consts::TAU * 700. / fs).exp();
@@ -837,11 +924,7 @@ impl EqRuntime {
             fx_coeffs: [Biquad::default(); 4],
             fx_channels: make_fx_channels(fs, channels),
             lofi_period: ((fs / 11025.).round() as u32).max(1),
-            pitch_window: pitch_window_samples(fs) as f32,
-            target_pitch: cfg.pitch_semitones,
-            cur_pitch: cfg.pitch_semitones,
-            pitch_mix,
-            pitch_phase: 0.,
+            pitch: PitchShifter::new(fs, channels, cfg.pitch_semitones),
             target_balance: cfg.balance,
             cur_balance: cfg.balance,
             target_width: cfg.stereo_width,
@@ -883,7 +966,7 @@ impl EqRuntime {
                 } else {
                     EqEffect::None
                 };
-                self.target_pitch = cfg.pitch_semitones;
+                self.pitch.set_semitones(cfg.pitch_semitones);
                 self.target_balance = cfg.balance;
                 self.target_width = cfg.stereo_width;
                 self.target_crossfeed = cfg.crossfeed;
@@ -988,25 +1071,6 @@ impl EqRuntime {
             } else {
                 self.preamp + d * self.ramp
             };
-            // Smooth pitch shift ratio & wet/dry bypass mix.
-            let dp = self.target_pitch - self.cur_pitch;
-            self.cur_pitch = if dp.abs() < 0.0005 {
-                self.target_pitch
-            } else {
-                self.cur_pitch + dp * self.ramp
-            };
-            let pitch_target_mix = if self.cur_pitch.abs() > 0.01 { 1. } else { 0. };
-            let dpm = pitch_target_mix - self.pitch_mix;
-            self.pitch_mix = if dpm.abs() < 0.0005 {
-                pitch_target_mix
-            } else {
-                self.pitch_mix + dpm * self.effect_ramp
-            };
-            if self.pitch_mix > 0.0005 {
-                let ratio = 2f64.powf(self.cur_pitch as f64 / 12.);
-                let delta = (1. - ratio) / self.pitch_window as f64;
-                self.pitch_phase = (self.pitch_phase + delta).rem_euclid(1.);
-            }
             // Smooth stereo balance and width.
             let db = self.target_balance - self.cur_balance;
             self.cur_balance = if db.abs() < 0.0005 {
@@ -1066,24 +1130,6 @@ impl EqRuntime {
         }
         // A broken file can hold anything, and an effect would repeat it for good.
         let mut y = finite(x).clamp(-16., 16.) as f64;
-        // Real-time dual-tap Hann-windowed pitch shifter (runs before EQ so EQ tracks perceived pitch).
-        if self.pitch_mix > 0.0005 {
-            let dry = y as f32;
-            let ch = &mut self.fx_channels[channel];
-            ch.pitch.write(dry);
-            let p0 = self.pitch_phase;
-            let p1 = (p0 + 0.5).rem_euclid(1.);
-            let d0 = 2. + p0 as f32 * self.pitch_window;
-            let d1 = 2. + p1 as f32 * self.pitch_window;
-            let w0 = 0.5 * (1. - (std::f64::consts::TAU * p0).cos()) as f32;
-            let w1 = 1. - w0;
-            let shifted = ch.pitch.read_cubic(d0) * w0 + ch.pitch.read_cubic(d1) * w1;
-            y = (dry + (shifted - dry) * self.pitch_mix) as f64;
-        } else if self.target_pitch.abs() > 0.01 {
-            // Prime delay line while ramping up from zero.
-            self.fx_channels[channel].pitch.write(y as f32);
-        }
-
         let states = &mut self.states[channel];
         for &i in &self.active[..self.count] {
             y = states[i].run(self.coeffs[i], y);
@@ -1193,12 +1239,13 @@ impl EqRuntime {
         }
         y as f32 * self.preamp
     }
-    /// Applies EQ, effects, spatial processing, spectrum capture, and volume to one frame (zero latency).
+    /// Applies EQ, effects, pitch shifting, spatial/crossfeed/ambient processing, spectrum capture, and volume to one frame.
     #[inline]
     pub(crate) fn process_frame(&mut self, frame: &mut [f32], volume: f32) {
         for (c, x) in frame.iter_mut().enumerate() {
             *x = self.process(c, *x);
         }
+        self.pitch.process_frame(frame);
         // Stereo-coupled effects (8D circular azimuth pan & Karaoke M/S vocal cut).
         if frame.len() >= 2 && self.effect_mix > 0.001 {
             match self.active_effect {
@@ -1418,6 +1465,56 @@ mod tests {
     }
 
     #[test]
+    fn pitch_shifter_zero_is_bit_transparent() {
+        let eq = Arc::new(EqShared::new());
+        eq.configure(EqConfig {
+            enabled: false,
+            pitch_semitones: 0.,
+            ..Default::default()
+        });
+        let mut rt = EqRuntime::new(eq, 48000., 2);
+        for n in 0..2048 {
+            let l = (n as f32 * 0.031).sin() * 0.5;
+            let r = (n as f32 * 0.047).cos() * 0.4;
+            let mut frame = [l, r];
+            rt.frame(&mut frame, 1.);
+            assert_eq!(frame, [l, r]);
+        }
+    }
+
+    #[test]
+    fn pitch_shifter_shifts_frequency_and_keeps_stereo_locked() {
+        let fs = 48000.;
+        let eq = Arc::new(EqShared::new());
+        eq.configure(EqConfig {
+            enabled: false,
+            pitch_semitones: 12., // +1 octave -> 440 Hz becomes ~880 Hz
+            ..Default::default()
+        });
+        let mut rt = EqRuntime::new(eq, fs, 2);
+        let mut prev = 0f32;
+        let mut crossings = 0u32;
+        let warmup = 8192;
+        let measure = 24000;
+        for n in 0..(warmup + measure) {
+            let s = 0.5 * (std::f32::consts::TAU * 440. * n as f32 / fs).sin();
+            let mut frame = [s, s];
+            rt.frame(&mut frame, 1.);
+            assert_eq!(frame[0], frame[1], "stereo channels must stay phase-locked");
+            assert!(frame[0].abs() <= 1.0);
+            if n >= warmup && prev <= 0. && frame[0] > 0. {
+                crossings += 1;
+            }
+            prev = frame[0];
+        }
+        let measured_hz = crossings as f32 * fs / measure as f32;
+        assert!(
+            (840.0..=920.0).contains(&measured_hz),
+            "expected ~880 Hz at +12 st, got {measured_hz:.1} Hz"
+        );
+    }
+
+    #[test]
     fn every_step_of_the_volume_is_heard_alike() {
         assert_eq!(perceptual_volume(0.), 0.);
         assert_eq!(perceptual_volume(1.), 1.);
@@ -1601,36 +1698,6 @@ mod tests {
         assert!(cut < flat_mid * 0.55, "cut={cut} flat={flat_mid}");
         let mut rt3 = EqRuntime::new(Arc::new(EqShared::new()), 48000., 2);
         assert!((flat_hi - sine_rms(48000., 6000., &mut rt3, 48000)).abs() < 0.02);
-    }
-
-    #[test]
-    fn pitch_shifter_shifts_frequency_and_keeps_stereo_locked() {
-        let eq = Arc::new(EqShared::new());
-        let mut cfg = EqConfig::default();
-        cfg.pitch_semitones = 12.; // +1 octave: 440 Hz -> ~880 Hz
-        eq.configure(cfg);
-        let fs = 48000f32;
-        let mut rt = EqRuntime::new(eq.clone(), fs, 2);
-        let mut crossings = 0usize;
-        let mut prev = 0f32;
-        for n in 0..48000 {
-            let s = (std::f32::consts::TAU * 440. * n as f32 / fs).sin() * 0.4;
-            let mut frame = [s, s];
-            rt.frame(&mut frame, 1.);
-            assert!(frame[0].is_finite() && frame[1].is_finite());
-            // Stereo channels stay identically phase-locked.
-            assert!((frame[0] - frame[1]).abs() < 1e-5, "stereo drift at {n}: {frame:?}");
-            if n > 24000 && prev <= 0. && frame[0] > 0. {
-                crossings += 1;
-            }
-            prev = frame[0];
-        }
-        // In 0.5 seconds, an 880 Hz wave crosses zero upward ~440 times (440 Hz would be ~220).
-        let measured_hz = crossings as f32 / 0.5;
-        assert!(
-            (measured_hz - 880.).abs() < 45.,
-            "expected ~880 Hz at +12 st, got {measured_hz} Hz"
-        );
     }
 
     #[test]

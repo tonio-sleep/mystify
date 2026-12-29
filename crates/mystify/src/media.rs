@@ -1263,6 +1263,11 @@ fn local_cover_bytes(url: &str) -> Option<Vec<u8>> {
 
 #[cfg(windows)]
 fn fetch_art_bytes(client: &reqwest::blocking::Client, url: &str) -> Option<Vec<u8>> {
+    if let Some(uri) = url.strip_prefix(mystify_core::local_files::LOCAL_ART_PREFIX) {
+        let path = mystify_core::local_files::path_for_uri(uri)?;
+        let bytes = mystify_core::local_files::cover_art_for_path(&path)?;
+        return (!bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024).then_some(bytes);
+    }
     if let Some(bytes) = local_cover_bytes(url) {
         return Some(bytes);
     }
@@ -1548,4 +1553,15 @@ fn smtc_thumbnail_stream_is_readable_multiple_times() {
         reader.ReadBytes(&mut buf).unwrap();
         assert_eq!(buf.as_slice(), payload);
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn local_art_prefix_for_unknown_uri_returns_none_without_http() {
+    let client = reqwest::blocking::Client::new();
+    let url = format!(
+        "{}spotify:local:Unknown:Album:Track:120",
+        mystify_core::local_files::LOCAL_ART_PREFIX
+    );
+    assert!(fetch_art_bytes(&client, &url).is_none());
 }

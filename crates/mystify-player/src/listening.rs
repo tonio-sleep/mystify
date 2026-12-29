@@ -25,6 +25,7 @@ pub(super) struct Listening {
     shuffle_by_playlist: HashMap<String, bool>,
     recent: VecDeque<String>,
     history_disabled: bool,
+    sessions_disabled: bool,
     played: VecDeque<Played>,
     audible: Option<Played>,
     /// Songs from before a restart, the latest first. Previous goes on with them.
@@ -78,11 +79,26 @@ impl Listening {
         }
     }
 
-    pub(super) fn set_recent(&mut self, recent: Vec<String>) {
+    pub(super) fn set_recent(&mut self, recent: Vec<String>) -> bool {
         if self.history_disabled {
-            return;
+            return false;
         }
-        self.recent = recent.into_iter().take(HISTORY_LIMIT).collect();
+        let mut seen = HashSet::with_capacity(recent.len().min(HISTORY_LIMIT));
+        let mut unique = VecDeque::with_capacity(recent.len().min(HISTORY_LIMIT));
+        for uri in recent {
+            if uri.is_empty() || !seen.insert(uri.clone()) {
+                continue;
+            }
+            unique.push_back(uri);
+            if unique.len() >= HISTORY_LIMIT {
+                break;
+            }
+        }
+        if unique == self.recent {
+            return false;
+        }
+        self.recent = unique;
+        true
     }
 
     pub(super) fn reorder(&self, tracks: &[Track], order: &mut [usize]) {
@@ -202,6 +218,9 @@ impl QueueModel {
             && track.narration.is_none()
             && history.recent.front() != Some(&track.uri)
         {
+            if let Some(pos) = history.recent.iter().position(|u| u == &track.uri) {
+                history.recent.remove(pos);
+            }
             history.recent.push_front(track.uri.clone());
             history.recent.truncate(HISTORY_LIMIT);
         }
@@ -282,10 +301,15 @@ impl QueueModel {
             {
                 continue;
             }
+            let mut leaving_smart = self.smart_current;
             if let Some(leaving) = self.listening.audible.take() {
+                leaving_smart = leaving.smart_current.or(leaving_smart);
                 if leaving.manual {
                     self.up_next.insert(0, leaving.track);
                 }
+            }
+            if let Some(left) = leaving_smart.filter(|&l| entry.smart_current != Some(l)) {
+                self.smart_played.remove(&left);
             }
             self.context_index = entry.index;
             if self.shuffle {
@@ -423,9 +447,13 @@ struct QueueSnapshot {
     smart_order: Vec<queue::SmartSlot>,
     smart_pos: usize,
     smart_current: Option<usize>,
+    smart_played: HashSet<usize>,
+    smart_removed: HashSet<usize>,
     autoplay_tracks: Vec<Track>,
     autoplay_next: usize,
     autoplay_current: Option<usize>,
+    autoplay_origin: HashMap<String, usize>,
+    autoplay_origin_seq: usize,
 }
 
 impl QueueSnapshot {
@@ -440,9 +468,13 @@ impl QueueSnapshot {
             smart_order: q.smart_order.clone(),
             smart_pos: q.smart_pos,
             smart_current: q.smart_current,
+            smart_played: q.smart_played.clone(),
+            smart_removed: q.smart_removed.clone(),
             autoplay_tracks: q.autoplay_tracks.clone(),
             autoplay_next: q.autoplay_next,
             autoplay_current: q.autoplay_current,
+            autoplay_origin: q.autoplay_origin.clone(),
+            autoplay_origin_seq: q.autoplay_origin_seq,
         }
     }
 
@@ -456,9 +488,13 @@ impl QueueSnapshot {
         q.smart_order = self.smart_order;
         q.smart_pos = self.smart_pos;
         q.smart_current = self.smart_current;
+        q.smart_played = self.smart_played;
+        q.smart_removed = self.smart_removed;
         q.autoplay_tracks = self.autoplay_tracks;
         q.autoplay_next = self.autoplay_next;
         q.autoplay_current = self.autoplay_current;
+        q.autoplay_origin = self.autoplay_origin;
+        q.autoplay_origin_seq = self.autoplay_origin_seq;
     }
 }
 
@@ -506,11 +542,23 @@ impl Sessions {
 }
 
 impl Engine {
+    pub(super) fn set_local_history(&mut self, enabled: bool) {
+        self.queue.listening.history_disabled = !enabled;
+        if !enabled && !self.queue.listening.recent.is_empty() {
+            self.queue.listening.recent.clear();
+            if self.queue.shuffle && self.queue.listening.mode == ShuffleMode::Fresh {
+                self.queue.reorder_active();
+                self.sync_queue_state();
+                self.publish();
+            }
+        }
+    }
+
     pub(super) fn set_session_file(&mut self, path: Option<PathBuf>) {
         let once = self.sessions.once.take();
         self.sessions = Sessions::default();
         self.sessions.once = once;
-        self.queue.listening.history_disabled = path.is_none();
+        self.queue.listening.sessions_disabled = path.is_none();
         self.queue.listening.recent.clear();
         self.queue.listening.played.clear();
         self.queue.listening.audible = None;
@@ -677,7 +725,7 @@ impl Engine {
             autoplay_current: q.autoplay_current,
         });
         self.sessions.undo = Some(Undo::Switch(entry.clone()));
-        if !q.listening.history_disabled {
+        if !q.listening.sessions_disabled {
             self.sessions.saved.insert(0, entry);
             self.sessions.saved.truncate(SESSION_LIMIT);
             self.state.sessions = self.sessions.info();
@@ -713,6 +761,13 @@ impl Engine {
         q.autoplay_tracks = saved.autoplay;
         q.autoplay_next = saved.autoplay_next;
         q.autoplay_current = saved.autoplay_current;
+        q.autoplay_origin = q
+            .autoplay_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.uri.clone(), i))
+            .collect();
+        q.autoplay_origin_seq = q.autoplay_tracks.len();
         q.seen_uris
             .extend(q.autoplay_tracks.iter().map(|t| t.uri.clone()));
         self.autoplay = None;
@@ -1542,5 +1597,420 @@ mod tests {
         assert!(e.queue.peek_next().is_none());
         assert!(e.queue.next_track(true).is_some());
         assert!(!e.queue.smart_order.is_empty());
+    }
+
+    #[test]
+    fn switching_shuffle_modes_reorders_similar_songs_autoplay_queue() {
+        let (mut e, _) = engine();
+        // Match real app startup: no session file on disk, local history enabled.
+        e.apply_meta_command(SetSessionFile(None));
+        e.apply_meta_command(SetLocalHistory(true));
+
+        // Single track by artist "a" with Similar songs (autoplay) queued behind it.
+        e.apply_meta_command(PlayTrack(track("a0")));
+        e.state.now_playing = e.pending.take();
+        let similar = vec![
+            track("a1"),
+            track("a2"),
+            track("b1"),
+            track("b2"),
+            track("c1"),
+            track("d1"),
+            track("e1"),
+        ];
+        let original_titles: Vec<String> = similar.iter().map(|t| t.title.clone()).collect();
+        assert_eq!(e.queue.append_autoplay(similar), original_titles.len());
+        e.sync_queue_state();
+
+        // Turn shuffle on and switch to Balanced: must avoid artist "a" first and space artists.
+        e.apply_meta_command(SetShuffle(true));
+        e.apply_meta_command(SetShuffleMode(ShuffleMode::Balanced));
+        let balanced: Vec<String> = e
+            .state
+            .upcoming
+            .iter()
+            .map(|u| u.track.title.clone())
+            .collect();
+        assert_eq!(balanced.len(), original_titles.len());
+        assert_ne!(
+            &balanced[0][..1],
+            "a",
+            "Balanced must avoid repeating the playing track's artist first"
+        );
+        assert!(balanced
+            .windows(2)
+            .all(|pair| pair[0][..1] != pair[1][..1]));
+
+        // Switch to Fresh with recent tracks: most recently played must move to the end.
+        e.apply_meta_command(SetRecentTracks(vec![
+            track("c1").uri,
+            track("b1").uri,
+        ]));
+        e.apply_meta_command(SetShuffleMode(ShuffleMode::Fresh));
+        let fresh: Vec<String> = e
+            .state
+            .upcoming
+            .iter()
+            .map(|u| u.track.title.clone())
+            .collect();
+        assert_eq!(fresh.len(), original_titles.len());
+        assert_eq!(&fresh[fresh.len() - 2..], ["b1", "c1"]);
+
+        // Switch to Smart and Random: every unplayed Similar song stays present once.
+        for mode in [ShuffleMode::Smart, ShuffleMode::Random] {
+            e.apply_meta_command(SetShuffleMode(mode));
+            let mut titles: Vec<String> = e
+                .state
+                .upcoming
+                .iter()
+                .map(|u| u.track.title.clone())
+                .collect();
+            titles.sort();
+            let mut expected = original_titles.clone();
+            expected.sort();
+            assert_eq!(titles, expected);
+        }
+
+        // Play two Similar songs, then switch modes: already-played prefix stays untouched.
+        let played1 = step(&mut e, Next);
+        let played2 = step(&mut e, Next);
+        e.state.now_playing = e.queue.current_track();
+        let prefix_before: Vec<String> = e.queue.autoplay_tracks[..e.queue.autoplay_next]
+            .iter()
+            .map(|t| t.title.clone())
+            .collect();
+        assert_eq!(prefix_before, [played1.clone(), played2.clone()]);
+        e.apply_meta_command(SetShuffleMode(ShuffleMode::Fresh));
+        let prefix_after: Vec<String> = e.queue.autoplay_tracks[..e.queue.autoplay_next]
+            .iter()
+            .map(|t| t.title.clone())
+            .collect();
+        assert_eq!(prefix_after, prefix_before);
+        assert_eq!(e.state.upcoming.len(), original_titles.len() - 2);
+        assert!(!e
+            .state
+            .upcoming
+            .iter()
+            .any(|u| u.track.title == played1 || u.track.title == played2));
+
+        // Clear autoplay and Undo preserves original arrival metadata so turning shuffle off restores order.
+        e.apply_meta_command(ClearAutoplay);
+        assert!(e.state.upcoming.is_empty());
+        assert!(!e.apply_meta_command(Undo));
+        assert_eq!(e.state.upcoming.len(), original_titles.len() - 2);
+
+        // Turning shuffle off restores the remaining unplayed Similar songs to arrival order
+        // without re-adding already-played songs.
+        e.apply_meta_command(SetShuffle(false));
+        let restored: Vec<String> = e
+            .state
+            .upcoming
+            .iter()
+            .map(|u| u.track.title.clone())
+            .collect();
+        let expected_restored: Vec<String> = original_titles
+            .into_iter()
+            .filter(|t| t != &played1 && t != &played2)
+            .collect();
+        assert_eq!(restored, expected_restored);
+
+        // Previous still walks back through the exact played Similar songs.
+        assert_eq!(step(&mut e, Previous), played1);
+    }
+
+    #[test]
+    fn autoplay_shuffle_handles_empty_and_single_track_tails_cleanly() {
+        let (mut e, _) = engine();
+        e.apply_meta_command(PlayTrack(track("a0")));
+        e.state.now_playing = e.pending.take();
+        e.apply_meta_command(SetShuffle(true));
+        for mode in [
+            ShuffleMode::Balanced,
+            ShuffleMode::Fresh,
+            ShuffleMode::Smart,
+            ShuffleMode::Random,
+        ] {
+            e.apply_meta_command(SetShuffleMode(mode));
+            assert!(e.state.upcoming.is_empty());
+        }
+        assert_eq!(e.queue.append_autoplay(vec![track("b1")]), 1);
+        e.sync_queue_state();
+        for mode in [
+            ShuffleMode::Balanced,
+            ShuffleMode::Fresh,
+            ShuffleMode::Smart,
+            ShuffleMode::Random,
+        ] {
+            e.apply_meta_command(SetShuffleMode(mode));
+            assert_eq!(e.state.upcoming.len(), 1);
+            assert_eq!(e.state.upcoming[0].track.title, "b1");
+        }
+        e.apply_meta_command(SetShuffle(false));
+        assert_eq!(e.state.upcoming.len(), 1);
+        assert_eq!(e.state.upcoming[0].track.title, "b1");
+    }
+
+    #[test]
+    fn fresh_shuffle_works_without_session_file_and_honors_local_history_toggle() {
+        let (mut e, _) = engine();
+        e.apply_meta_command(SetSessionFile(None));
+        e.apply_meta_command(SetLocalHistory(true));
+        e.apply_meta_command(playlist("one"));
+        let first = e.pending.take().unwrap();
+        e.queue.started(&first, false);
+        e.apply_meta_command(PlayContext {
+            label: "mix".into(),
+            uri: "spotify:playlist:mix".into(),
+            tracks: vec![track("a"), track("b"), track("c"), track("d"), track("e")],
+            start: 0,
+        });
+        assert!(
+            e.state.sessions.is_empty(),
+            "SetSessionFile(None) must keep resumable sessions disabled"
+        );
+        e.apply_meta_command(SetRecentTracks(vec![track("b").uri, track("c").uri]));
+        // Playing track "d" also records into recent while local history is enabled.
+        e.queue.started(&track("d"), false);
+        e.apply_meta_command(SetShuffle(true));
+        e.apply_meta_command(SetShuffleMode(ShuffleMode::Fresh));
+        let titles: Vec<&str> = e
+            .state
+            .upcoming
+            .iter()
+            .map(|u| u.track.title.as_str())
+            .collect();
+        // Order of recency (most recent first): d, b, c -> Fresh puts unplayed e first, then c, b, d.
+        assert_eq!(titles, ["e", "c", "b", "d"]);
+
+        // Disabling local history clears recency and ignores subsequent SetRecentTracks/started.
+        e.apply_meta_command(SetLocalHistory(false));
+        e.apply_meta_command(SetRecentTracks(vec![track("e").uri]));
+        e.queue.started(&track("e"), false);
+        assert!(e.queue.listening.recent.is_empty());
+    }
+
+    #[test]
+    fn smart_shuffle_seed_handles_synthetic_contexts_and_ignores_local() {
+        let (mut e, _) = engine();
+        // Synthetic multi-track context (e.g. Artist Liked Songs) uses current track as seed context.
+        e.apply_meta_command(PlayContext {
+            label: "Liked by artist".into(),
+            uri: "mystify:liked:spotify:artist:1".into(),
+            tracks: vec![track("a"), track("b"), track("c")],
+            start: 1,
+        });
+        assert_eq!(
+            e.smart_shuffle_seed(),
+            Some(("spotify:track:b".into(), "spotify:track:b".into()))
+        );
+
+        // Single track with empty context has no smart shuffle seed.
+        e.apply_meta_command(PlayTrack(track("solo")));
+        assert_eq!(e.smart_shuffle_seed(), None);
+
+        // Local-files context has no smart shuffle seed.
+        e.apply_meta_command(PlayContext {
+            label: "Local".into(),
+            uri: "spotify:local:folder".into(),
+            tracks: vec![track("a"), track("b")],
+            start: 0,
+        });
+        assert_eq!(e.smart_shuffle_seed(), None);
+    }
+
+    #[test]
+    fn smart_shuffle_does_not_requeue_played_or_removed_recommendations() {
+        let (mut e, _) = engine();
+        let tracks: Vec<_> = (0..9).map(|i| track(&format!("ctx{i}"))).collect();
+        e.apply_meta_command(PlayContext {
+            label: "mix".into(),
+            uri: "spotify:playlist:mix".into(),
+            tracks,
+            start: 0,
+        });
+        e.state.now_playing = e.queue.current_track();
+        e.apply_meta_command(SetShuffle(true));
+        e.apply_meta_command(SetShuffleMode(ShuffleMode::Smart));
+        let recs: Vec<_> = (0..4).map(|i| track(&format!("rec{i}"))).collect();
+        assert_eq!(e.queue.apply_smart_tracks(recs), 4);
+        e.sync_queue_state();
+
+        // Advance to the first Smart recommendation ("rec0") and remove "rec1" from the queue.
+        let _ = e.queue.next_track(true).unwrap();
+        let _ = e.queue.next_track(true).unwrap();
+        let playing_smart = e.queue.next_track(true).unwrap();
+        assert_eq!(playing_smart.title, "rec0");
+        e.state.now_playing = Some(playing_smart);
+        e.apply_meta_command(RemoveUpcoming(UpcomingSource::SmartShuffle(1)));
+        assert!(!e.state.upcoming.iter().any(|u| u.track.title == "rec1"));
+
+        // Switching Smart -> Balanced -> Smart and toggling shuffle off/on must not
+        // re-queue either the currently playing/played "rec0" or removed "rec1".
+        e.apply_meta_command(SetShuffleMode(ShuffleMode::Balanced));
+        e.apply_meta_command(SetShuffleMode(ShuffleMode::Smart));
+        let titles: Vec<&str> = e.state.upcoming.iter().map(|u| u.track.title.as_str()).collect();
+        assert!(!titles.contains(&"rec0"), "played smart track must not re-enter queue");
+        assert!(!titles.contains(&"rec1"), "removed smart track must not resurrect");
+        assert!(titles.contains(&"rec2"), "unused smart tracks must still interleave");
+
+        e.apply_meta_command(SetShuffle(false));
+        e.apply_meta_command(SetShuffle(true));
+        let titles: Vec<&str> = e.state.upcoming.iter().map(|u| u.track.title.as_str()).collect();
+        assert!(!titles.contains(&"rec0"));
+        assert!(!titles.contains(&"rec1"));
+        assert!(titles.contains(&"rec2"));
+
+        // RepeatMode::Context wraparound resets played smart tracks while keeping removed ones out.
+        e.queue.repeat = RepeatMode::Context;
+        while e.queue.smart_pos + 1 < e.queue.smart_order.len() {
+            assert!(e.queue.next_track(true).is_some());
+        }
+        assert!(e.queue.next_track(true).is_some());
+        e.sync_queue_state();
+        let wrapped: Vec<&str> = e.state.upcoming.iter().map(|u| u.track.title.as_str()).collect();
+        assert!(!wrapped.contains(&"rec1"), "removed smart track stays excluded across repeat");
+    }
+
+    #[test]
+    fn late_recent_tracks_and_dedup_update_active_fresh_queue() {
+        let (mut e, _) = engine();
+        e.apply_meta_command(SetSessionFile(None));
+        e.apply_meta_command(SetLocalHistory(true));
+        e.apply_meta_command(SetShuffleMode(ShuffleMode::Fresh));
+        e.apply_meta_command(SetShuffle(true));
+        // Startup Restore arrives before local listening journal finishes loading.
+        e.apply_meta_command(Restore {
+            label: "mix".into(),
+            uri: "spotify:playlist:mix".into(),
+            tracks: vec![track("a"), track("b"), track("c"), track("d"), track("e")],
+            index: 0,
+            position_ms: 0,
+            volume: 0.8,
+            played: None,
+        });
+        assert!(e.queue.listening.recent.is_empty());
+
+        // Late SetRecentTracks arrives with duplicates; must deduplicate and reorder immediately.
+        let mut noisy = vec![track("b").uri; 50];
+        noisy.push(track("c").uri);
+        noisy.push(track("b").uri);
+        noisy.push(track("d").uri);
+        e.apply_meta_command(SetRecentTracks(noisy));
+        let unique: Vec<&str> = e.queue.listening.recent.iter().map(String::as_str).collect();
+        assert_eq!(unique, [track("b").uri, track("c").uri, track("d").uri]);
+        let titles: Vec<&str> = e.state.upcoming.iter().map(|u| u.track.title.as_str()).collect();
+        // Most recent first: b, c, d -> Fresh puts unplayed e first, then d, c, b.
+        assert_eq!(titles, ["e", "d", "c", "b"]);
+
+        // Replaying "d" moves it to the front without duplicating it in recent.
+        e.queue.started(&track("d"), false);
+        let after_replay: Vec<&str> = e.queue.listening.recent.iter().map(String::as_str).collect();
+        assert_eq!(after_replay, [track("d").uri, track("b").uri, track("c").uri]);
+    }
+
+    #[test]
+    fn autoplay_reorder_protects_autoplay_current_and_skips_unplayable_anchor() {
+        let (mut e, _) = engine();
+        let mut unplayable = track("b9");
+        unplayable.playable = false;
+        e.apply_meta_command(PlayContext {
+            label: "mix".into(),
+            uri: "spotify:playlist:mix".into(),
+            tracks: vec![track("a0"), unplayable],
+            start: 0,
+        });
+        e.state.now_playing = e.queue.current_track();
+        e.apply_meta_command(SetShuffle(true));
+        assert_eq!(
+            e.queue.append_autoplay(vec![track("a1"), track("b1"), track("c1"), track("d1")]),
+            4
+        );
+        // Balanced anchor must fall back to playable "a0" (artist "a"), not unplayable "b9".
+        e.apply_meta_command(SetShuffleMode(ShuffleMode::Balanced));
+        let upcoming: Vec<&str> = e
+            .state
+            .upcoming
+            .iter()
+            .filter(|u| matches!(u.source, UpcomingSource::Autoplay(_)))
+            .map(|u| u.track.title.as_str())
+            .collect();
+        assert_ne!(&upcoming[0][..1], "a");
+
+        // Even if autoplay_next lags behind autoplay_current, reorder never moves autoplay_current.
+        e.queue.autoplay_current = Some(1);
+        e.queue.autoplay_next = 1;
+        let current_uri = e.queue.autoplay_tracks[1].uri.clone();
+        e.apply_meta_command(SetShuffleMode(ShuffleMode::Random));
+        assert_eq!(e.queue.autoplay_tracks[1].uri, current_uri);
+    }
+
+    #[test]
+    fn connecting_new_output_continues_while_disconnect_honors_pause_setting() {
+        let (mut e, _) = engine();
+        e.begin_track(track("a"));
+        e.state.playing = true;
+        e.state.paused = false;
+        e.state.audio_loading = false;
+        e.state.position_ms = 5_000;
+        e.pause_on_disconnect = true;
+
+        // Connecting a new default output while the old one stays active sends SetOutput.
+        // It must not pause playback or report a disconnect.
+        e.apply_meta_command(SetOutput(Some("bluetooth".into())));
+        assert!(e.state.playing && !e.state.paused);
+        assert_eq!(e.state.output_lost_serial, 0);
+
+        // Actual disconnect with pause_on_disconnect=true parks playback and increments output_lost_serial.
+        assert!(e.apply_meta_command(DefaultOutputChanged(Some("speakers".into()))));
+        assert!(e.state.paused && !e.state.playing);
+        assert_eq!(e.state.output_lost_serial, 1);
+
+        // With pause_on_disconnect=false, an actual disconnect switches without parking.
+        e.apply_meta_command(SetPauseOnDisconnect(false));
+        e.state.playing = true;
+        e.state.paused = false;
+        e.apply_meta_command(DefaultOutputChanged(Some("headphones".into())));
+        assert!(e.state.playing && !e.state.paused);
+        assert_eq!(e.state.output_lost_serial, 1);
+    }
+
+    #[test]
+    fn pitch_current_only_resets_on_next_and_repeat_but_survives_first_start_and_reopen() {
+        let (mut e, _) = engine();
+        e.eq.configure(mystify_audio::eq::EqConfig {
+            pitch_semitones: 3.0,
+            pitch_current_only: true,
+            ..Default::default()
+        });
+        e.apply_meta_command(Restore {
+            label: "mix".into(),
+            uri: "spotify:playlist:mix".into(),
+            tracks: vec![track("a"), track("b")],
+            index: 0,
+            position_ms: 0,
+            volume: 0.8,
+            played: None,
+        });
+        // First actual playback of the restored track keeps the shifted pitch.
+        e.begin_track(track("a"));
+        assert_eq!(e.eq.pitch_semitones(), 3.0);
+
+        // Reopening the audio output on the same track preserves the shifted pitch.
+        e.reopening_output = true;
+        e.begin_track(track("a"));
+        assert_eq!(e.eq.pitch_semitones(), 3.0);
+
+        // Repeating the same track resets pitch back to 0.
+        e.begin_track(track("a"));
+        assert_eq!(e.eq.pitch_semitones(), 0.0);
+
+        // Moving to a different track also resets pitch back to 0.
+        e.eq.configure(mystify_audio::eq::EqConfig {
+            pitch_semitones: -2.0,
+            pitch_current_only: true,
+            ..Default::default()
+        });
+        e.begin_track(track("b"));
+        assert_eq!(e.eq.pitch_semitones(), 0.0);
     }
 }

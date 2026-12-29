@@ -35,6 +35,22 @@ pub struct UpnpDevice {
     pub services: HashMap<String, UpnpService>,
 }
 
+impl UpnpDevice {
+    /// Match the TV model code from the device description, never a user-assigned name.
+    pub fn is_samsung_d_tv(&self) -> bool {
+        let model = self.model.trim().as_bytes();
+        !self.sonos
+            && model.len() >= 9
+            && model[0].eq_ignore_ascii_case(&b'U')
+            && matches!(model[1].to_ascii_uppercase(), b'A' | b'E' | b'N')
+            && model[2..4].iter().all(u8::is_ascii_digit)
+            && model[4].eq_ignore_ascii_case(&b'D')
+            && model[5..9].iter().all(u8::is_ascii_digit)
+            && model.get(9).is_none_or(u8::is_ascii_alphabetic)
+            && model[9..].iter().all(u8::is_ascii_alphanumeric)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct XmlNode {
     pub name: String,
@@ -155,6 +171,7 @@ pub fn parse_xml(source: &str) -> Result<XmlNode, String> {
 
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -181,8 +198,11 @@ pub async fn soap_action(
 
     let status = resp.status();
     let text = resp.text().await.map_err(|e| format!("SOAP {action} read failed: {e}"))?;
-    let doc = parse_xml(&text)?;
+    soap_response(action, status, &text)
+}
 
+fn soap_response(action: &str, status: reqwest::StatusCode, text: &str) -> Result<XmlNode, String> {
+    let doc = parse_xml(text).map_err(|e| format!("SOAP {action} response failed: {e}"))?;
     let mut faults = Vec::new();
     doc.find_all("Fault", &mut faults);
     if !status.is_success() || !faults.is_empty() {
@@ -191,7 +211,11 @@ pub async fn soap_action(
             .or_else(|| doc.first_text("faultstring"))
             .map(str::to_owned)
             .unwrap_or_else(|| format!("receiver HTTP {status}"));
-        return Err(msg);
+        let code = doc.first_text("errorCode").and_then(|n| n.parse::<u32>().ok());
+        return Err(match code {
+            Some(code) => format!("{action} failed (UPnP {code}): {msg}"),
+            None => format!("{action} failed: {msg}"),
+        });
     }
     Ok(doc)
 }
@@ -426,6 +450,49 @@ pub async fn probe_sonos_artwork(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samsung_d_profile_uses_the_regional_model_code_only() {
+        let desc = r#"<root><device>
+            <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+            <friendlyName>[TV]</friendlyName><modelName>UA46D6600</modelName>
+            <serviceList><service>
+                <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                <controlURL>/AVTransport</controlURL>
+            </service></serviceList>
+        </device></root>"#;
+        let mut device = parse_device_description("http://192.168.1.45/desc.xml", desc)
+            .unwrap()
+            .unwrap();
+        assert!(device.is_samsung_d_tv());
+        for model in ["UE55D7000LSXXN", "UN40D6000", " ua46d6600wm "] {
+            device.model = model.into();
+            assert!(device.is_samsung_d_tv(), "{model}");
+        }
+        device.sonos = true;
+        assert!(!device.is_samsung_d_tv());
+        device.sonos = false;
+        for model in [
+            "", "TV", "UA46D660", "UA46D66000", "UA46F6600", "AV46D6600",
+            "UE4AD6600", "UN55D600A", "UA46D6600 speaker",
+        ] {
+            device.model = model.into();
+            assert!(!device.is_samsung_d_tv(), "{model}");
+        }
+    }
+
+    #[test]
+    fn action_and_receiver_code_survive_a_soap_fault() {
+        let response = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+            <s:Body><s:Fault><faultstring>UPnPError</faultstring><detail>
+            <UPnPError xmlns="urn:schemas-upnp-org:control-1-0">
+                <errorCode>714</errorCode><errorDescription>Illegal MIME-type</errorDescription>
+            </UPnPError></detail></s:Fault></s:Body></s:Envelope>"#;
+        for status in [reqwest::StatusCode::INTERNAL_SERVER_ERROR, reqwest::StatusCode::OK] {
+            let err = soap_response("SetAVTransportURI", status, response).unwrap_err();
+            assert_eq!(err, "SetAVTransportURI failed (UPnP 714): Illegal MIME-type");
+        }
+    }
 
     #[test]
     fn parses_sonos_description_and_coordinator() {

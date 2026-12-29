@@ -589,6 +589,16 @@ impl Desk {
                 if this.fold(ui, "equalizer", tr("Equalizer"), if this.extra.eq_enabled { tr("On") } else { tr("Off") }) {
                     this.fold_body(ui, |this, ui| this.equalizer(ui));
                 }
+                let pitch_st = this.extra.pitch_semitones_sanitized();
+                let pitch_status = if pitch_st.abs() >= 0.05 {
+                    let s = format!("{pitch_st:+.1}").replace('-', "−");
+                    format!("{} st", s.trim_end_matches(".0"))
+                } else {
+                    tr("Off").into()
+                };
+                if this.fold(ui, "pitch-shifter", tr("Pitch & Key Shifter"), &pitch_status) {
+                    this.fold_body(ui, |this, ui| this.pitch_shifter(ui));
+                }
             },
         );
     }
@@ -674,7 +684,7 @@ impl Desk {
             ui,
             "appearance",
             tr("Appearance"),
-            tr("Layout, theme, zoom, and track list columns"),
+            tr("Layout, theme, colors, and zoom"),
             |this, ui| {
                 use skin::Choice;
                 let a = row(ui, skin::cards_height(ui.available_width(), Choice::ALL.len()));
@@ -1218,7 +1228,11 @@ impl Desk {
         if r.changed() {
             self.extra.crossfade_length = secs.round() as u8;
             self.extra.apply_sound(&self.player);
-            self.save()
+            if r.held {
+                self.v.color_dirty = true;
+            } else {
+                self.save();
+            }
         }
     }
 

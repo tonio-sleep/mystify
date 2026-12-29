@@ -172,6 +172,50 @@ fn changing_shuffle_style_updates_the_audible_queue_without_restarting() {
 }
 
 #[test]
+fn shuffle_mode_change_while_paused_wakes_ui_and_updates_queue_immediately() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (player, _) = play(0);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = wakes.clone();
+    player.set_waker(move || {
+        wakes_cb.fetch_add(1, Ordering::Relaxed);
+    });
+    assert!(player.has_waker());
+
+    player.set_shuffle(true);
+    let playing = until(&player, "shuffle playing", |s| s.shuffle && s.playing);
+    // Routine playhead ticks must not spam the UI waker while playing steadily.
+    let wakes_while_playing = wakes.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        wakes.load(Ordering::Relaxed),
+        wakes_while_playing,
+        "routine playhead progress ticks should use publish_quiet without waking the UI"
+    );
+
+    // Pause playback, then switch shuffle style: the engine must wake the UI
+    // and publish the reordered queue immediately without resuming playback.
+    player.send(PlayerCommand::SetPaused(true));
+    let paused = until(&player, "paused", |s| s.paused && !s.playing);
+    let recent = paused.upcoming[0].track.uri.clone();
+    let wakes_before = wakes.load(Ordering::Relaxed);
+    player.send(PlayerCommand::SetRecentTracks(vec![recent.clone()]));
+    player.send(PlayerCommand::SetShuffleMode(ShuffleMode::Fresh));
+    let started = Instant::now();
+    let updated = until(&player, "paused fresh reorder", |s| {
+        assert!(s.paused && !s.playing);
+        assert_eq!(s.playback_generation, playing.playback_generation);
+        s.upcoming.last().is_some_and(|i| i.track.uri == recent)
+    });
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(
+        wakes.load(Ordering::Relaxed) > wakes_before,
+        "SetShuffleMode must invoke the UI waker so paused windows repaint immediately"
+    );
+    assert_eq!(updated.upcoming.last().unwrap().track.uri, recent);
+}
+
+#[test]
 fn sleep_at_end_prevents_handover_and_repeat_without_a_ui_tick() {
     let (player, tracks) = play(0);
     player.send(mix(&tracks[..2]));
@@ -190,6 +234,25 @@ fn sleep_at_end_prevents_handover_and_repeat_without_a_ui_tick() {
     assert_eq!(after.position_ms, 3000);
     assert_eq!(after.upcoming[0].track.title, "b");
     assert_eq!(after.repeat, RepeatMode::Track);
+}
+
+#[test]
+fn cast_skips_and_completion_leave_local_output_paused_until_handoff() {
+    let (player, _) = play(0);
+    player.send(PlayerCommand::SetCastOutput(true));
+    until(&player, "cast handoff", |s| s.paused);
+    player.next();
+    let skipped = until(&player, "manual skip", |s| title(s) == "b" && s.paused);
+    assert!(!skipped.playing && !skipped.audio_loading);
+    player.send(PlayerCommand::CastFinished { generation: skipped.playback_generation });
+    let next = until(&player, "receiver finished", |s| title(s) == "c" && s.paused);
+    assert_eq!(next.finished_serial, skipped.finished_serial + 1);
+    player.send(PlayerCommand::SetCastOutput(false));
+    player.send(PlayerCommand::CastFinished { generation: next.playback_generation });
+    player.seek_ms(500);
+    player.send(PlayerCommand::SetPaused(false));
+    let resumed = until(&player, "local handoff", |s| s.playing && s.position_ms >= 500);
+    assert_eq!(title(&resumed), "c");
 }
 
 #[test]
@@ -473,7 +536,7 @@ pub(crate) fn engine() -> (Engine, Sender<PlayerCommand>) {
     let dir = std::env::temp_dir().join(format!("mystify-engine-{}", std::process::id()));
     let cache = AudioCache::new(dir, 1 << 20);
     let loader = Loader::new(ApiClient::new("test"), cache.clone()).unwrap();
-    let engine = Engine::new(Default::default(), rx, loader, cache, Arc::new(EqShared::new()));
+    let engine = Engine::new(Default::default(), rx, loader, cache, Arc::new(EqShared::new()), Default::default());
     (engine, tx)
 }
 

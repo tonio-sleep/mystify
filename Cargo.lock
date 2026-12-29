@@ -1989,7 +1989,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mystify"
-version = "0.9.5"
+version = "0.9.8"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
@@ -1998,6 +1998,7 @@ dependencies = [
  "futures-util",
  "image",
  "libc",
+ "log",
  "mystify-core",
  "mystify-player",
  "objc2 0.6.5",
@@ -2024,7 +2025,7 @@ dependencies = [
 
 [[package]]
 name = "mystify-audio"
-version = "0.9.5"
+version = "0.9.8"
 dependencies = [
  "claxon",
  "cpal",
@@ -2032,17 +2033,19 @@ dependencies = [
  "lewton",
  "libc",
  "pulseaudio",
+ "rusty_mp3",
  "serde",
  "symphonia",
 ]
 
 [[package]]
 name = "mystify-core"
-version = "0.9.5"
+version = "0.9.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "flate2",
+ "if-addrs",
  "md-5",
  "mdns-sd",
  "mystify-audio",
@@ -2056,6 +2059,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
@@ -2064,7 +2068,7 @@ dependencies = [
 
 [[package]]
 name = "mystify-player"
-version = "0.9.5"
+version = "0.9.8"
 dependencies = [
  "mystify-audio",
  "mystify-core",
@@ -2075,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "mystify-proto"
-version = "0.9.5"
+version = "0.9.8"
 
 [[package]]
 name = "naga"
@@ -3392,6 +3396,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusty_mp3"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad4bac13cf26ab36a6149efe2534f8e11c947b36334eb295cd6171127712d91"
 
 [[package]]
 name = "ryu"

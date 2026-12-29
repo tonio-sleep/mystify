@@ -412,6 +412,7 @@ impl Desk {
             tr("Stored on this device for this account"), |this, ui| {
                 if this.setting_switch(ui, tr("Remember local listening"), !this.extra.no_local_history) {
                     this.extra.no_local_history = !this.extra.no_local_history;
+                    this.player.send(PlayerCommand::SetLocalHistory(!this.extra.no_local_history));
                     let log = &mut this.v.listening;
                     let recent = if this.extra.no_local_history { log.checkpoint(); Vec::new() } else { log.recent() };
                     this.player.send(PlayerCommand::SetRecentTracks(recent));

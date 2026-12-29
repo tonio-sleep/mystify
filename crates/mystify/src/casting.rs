@@ -102,7 +102,7 @@ impl Desk {
     }
     /// Searches while the list is open, and moves playback once Spotify lists the device.
     pub fn sync_casting(&mut self, ctx: &mut Context) {
-        self.sync_upnp(ctx);
+        self.sync_upnp();
         let open = self.v.pane == Pane::Connect && !self.extra.no_connect && self.v.connect.connected && !cfg!(test);
         if !open {
             self.v.casting.search = None

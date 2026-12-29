@@ -6,6 +6,7 @@ pub mod growing;
 pub mod local;
 mod loudness;
 mod mix;
+mod mp3;
 pub mod ogg;
 pub mod playback;
 #[cfg(target_os = "linux")]
@@ -20,5 +21,6 @@ pub use growing::GrowingAudio;
 pub use local::{decode_file, decode_file_bytes, probe_info, AudioInfo, StreamDecoder};
 pub use loudness::Loudness;
 pub use mix::{Blend, Curve, CurvePoint, EqBlend, FilterBlend, VolumeBlend};
+pub use mp3::Mp3Stream;
 pub use ogg::{decode_ogg_vorbis, vorbis_info, DecodedAudio};
 pub use playback::Player;

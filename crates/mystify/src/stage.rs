@@ -62,6 +62,45 @@ fn device_icon(kind: connect::DeviceKind) -> Icon {
         _ => Icon::Devices,
     }
 }
+fn local_device(id: &str) -> connect::DeviceView {
+    connect::DeviceView {
+        id: id.into(),
+        name: "Mystify".into(),
+        kind: connect::DeviceKind::Computer,
+        is_self: true,
+        can_play: true,
+        can_transfer: true,
+        ..Default::default()
+    }
+}
+
+/// DLNA works without a Spotify device list. Google Cast needs Spotify Connect.
+fn pane_devices(
+    casting: &casting::Casting,
+    cluster: Option<&connect::ClusterView>,
+    local_id: &str,
+) -> Vec<connect::DeviceView> {
+    let mut devices = if let Some(cluster) = cluster {
+        casting.with_speakers(&cluster.devices)
+    } else {
+        let mut devices = Vec::new();
+        casting.upnp.append_devices(&mut devices);
+        devices
+    };
+    // Returning from a renderer stops the local UPnP worker, even if Connect is offline.
+    if casting.upnp.is_active() {
+        if let Some(pc) = devices.iter_mut().find(|d| d.id == local_id) {
+            pc.is_self = true;
+            pc.is_offline = false;
+            pc.can_play = true;
+            pc.can_transfer = true;
+        } else {
+            devices.insert(0, local_device(local_id));
+        }
+    }
+    devices
+}
+
 fn draw_connect_active(
     ui: &mut Ui,
     card: Rect,
@@ -157,20 +196,33 @@ impl Desk {
                 self.v.stage.requested = step
             }
         }
-        if self.audio.now_playing.as_ref().map(|t| &t.uri)
-            != next.now_playing.as_ref().map(|t| &t.uri)
+        let prev_gen = std::mem::replace(&mut self.v.last_playback_gen, next.playback_generation);
+        let uri_changed = self.audio.now_playing.as_ref().map(|t| &t.uri)
+            != next.now_playing.as_ref().map(|t| &t.uri);
+        let gen_changed = prev_gen != 0
+            && next.playback_generation != prev_gen
+            && next.now_playing.is_some();
+        let engine_reset = self.remote_target().is_none()
+            && self.extra.pitch_current_only
+            && self.extra.pitch_semitones.abs() >= 0.01
+            && self.player.equalizer().pitch_semitones().abs() < 0.001;
+        if engine_reset
+            || ((uri_changed || gen_changed)
+                && self.audio.now_playing.is_some()
+                && self.extra.pitch_current_only
+                && self.extra.pitch_semitones.abs() >= 0.01)
         {
+            self.extra.pitch_semitones = 0.;
+            self.player.equalizer().configure(self.extra.eq_config());
+            self.save();
+        }
+        if uri_changed {
             let sign = if self.v.stage.requested < 0 { -1. } else { 1. };
             self.v.stage.requested = 0;
             self.v.bar_old = self.audio.now_playing.clone();
             self.v.bar_sign = sign;
             self.v.bar_since = ctx.time;
             self.v.seek = None;
-            if self.extra.eq_pitch_per_track && self.extra.eq_pitch_semitones.abs() > 0.01 {
-                self.extra.eq_pitch_semitones = 0.;
-                self.player.equalizer().configure(self.extra.eq_config());
-                self.save();
-            }
         } else if self.audio.position_ms > 2000 && next.position_ms < 500 {
             self.v.stage.requested = 0
         }
@@ -202,6 +254,44 @@ impl Desk {
         ) {
             self.v.outputs = None;
             self.jobs.outputs()
+        }
+        for (id, label, tip, current, apply) in [
+            (
+                "output-auto-switch",
+                tr("Auto-switch to new output"),
+                tr("Switch automatically when a new output connects; turn off to stay on the current output"),
+                self.auto_switch_output(),
+                true,
+            ),
+            (
+                "output-pause-disconnect",
+                tr("Pause on disconnect"),
+                tr("Pause playback if your current output unplugs or disconnects"),
+                self.pause_on_disconnect(),
+                false,
+            ),
+        ] {
+            let t = row(ui, 38.);
+            let label_r = sub(t, 11., 0., (t.width() - 72.).max(40.), t.height());
+            text(ui, label_r, label, 13.5, Weight::Medium, text_color());
+            let tip_r = ui.interact(ui.make_id((id, "tip")), label_r, Sense::Hover);
+            if tip_r.hovered {
+                tooltip(ui.ctx, tip_r.id, label_r, tip);
+            }
+            let mut val = current;
+            let r = ui.in_rect(
+                id,
+                sub(t, t.width() - 56., 3., 52., 32.),
+                |ui| ui.add(Toggle::new(&mut val).scale(0.82).tint(accent_color())),
+            );
+            ui.ctx.access_label(r.id, label);
+            if r.changed() {
+                if apply {
+                    self.set_auto_switch_output(val);
+                } else {
+                    self.set_pause_on_disconnect(val);
+                }
+            }
         }
         let Some(devices) = &self.v.outputs else {
             spinner(ui, ui.available().center(), 1.);
@@ -247,7 +337,8 @@ impl Desk {
                     if r.hovered {
                         tooltip(ui.ctx, r.id, b, name)
                     }
-                    if r.clicked() && !on {
+                    let pinned_away = id.is_none() && self.is_pinned_away_from_default();
+                    if r.clicked() && (!on || pinned_away) {
                         change = Some(id.cloned());
                     }
                 }
@@ -262,7 +353,11 @@ impl Desk {
         }
     }
     pub fn connect_pane(&mut self, ui: &mut Ui) {
-        if self.v.offline {
+        let mut snap = self.v.connect.clone();
+        let enabled = !self.v.offline && !self.extra.no_connect && snap.enabled;
+        let cluster = snap.cluster.take().filter(|_| enabled);
+        let mut others = pane_devices(&self.v.casting, cluster.as_ref(), &snap.local_id);
+        if self.v.offline && others.is_empty() {
             state(
                 ui,
                 Icon::Devices,
@@ -272,16 +367,22 @@ impl Desk {
             );
             return;
         }
-        let snap = self.v.connect.clone();
-        if self.extra.no_connect || !snap.enabled {
-            if state(ui, Icon::Devices, tr("Connect is off"), tr("Plays here, controlled from anywhere"), Some((tr("Turn on Connect"), Icon::Devices))) {
+        if !enabled && !self.v.offline {
+            let turn_on = if others.is_empty() {
+                state(ui, Icon::Devices, tr("Connect is off"), tr("Plays here, controlled from anywhere"), Some((tr("Turn on Connect"), Icon::Devices)))
+            } else {
+                let b = row(ui, 36.);
+                pill(ui, "connect-enable", b, tr("Turn on Connect"), Some(Icon::Devices), false)
+            };
+            if turn_on {
                 self.extra.no_connect = false;
                 self.connect.enable(true);
                 self.save();
             }
-            return;
-        }
-        let Some(cluster) = snap.cluster.clone() else {
+            if others.is_empty() {
+                return;
+            }
+        } else if cluster.is_none() && others.is_empty() {
             let a = row(ui, 170.);
             spinner(ui, a.center(), 1.);
             center(
@@ -310,27 +411,21 @@ impl Desk {
                 self.connect.refresh();
             }
             return;
-        };
-        let connected = snap.connected;
-        let local_id = snap.local_id.clone();
+        }
+        let waiting = enabled && cluster.is_none();
+        let cluster = cluster.unwrap_or_default();
+        let connected = enabled && snap.connected;
+        let local_id = &snap.local_id;
         let active = self
             .v
             .casting
             .upnp
             .active_device_view()
             .or_else(|| cluster.active().cloned())
-            .or_else(|| cluster.device(&local_id).cloned())
-            .or_else(|| {
-                Some(connect::DeviceView {
-                    id: local_id.clone(),
-                    name: "Mystify".into(),
-                    kind: connect::DeviceKind::Computer,
-                    is_self: true,
-                    can_play: true,
-                    ..Default::default()
-                })
-            });
+            .or_else(|| cluster.device(local_id).cloned())
+            .or_else(|| Some(local_device(local_id)));
         let active_id = active.as_ref().map(|d| d.id.as_str()).unwrap_or_default();
+        others.retain(|d| d.id != active_id);
         if self
             .v
             .connect_active
@@ -370,7 +465,7 @@ impl Desk {
                 .fade(6., 18.)
                 .show(ui, |ui| {
                     ui.spacing = 8.;
-                    if !connected {
+                    if enabled && !connected {
                         let b = row(ui, 30.);
                         surface(ui, b, 12., 0.12);
                         spinner(ui, vec2(b.left() + 19., b.center().y), 0.9);
@@ -386,6 +481,12 @@ impl Desk {
                             Weight::Medium,
                             MUTED,
                         );
+                        if waiting {
+                            let b = row(ui, 36.);
+                            if pill(ui, "connect-retry", b, tr("Try again"), Some(Icon::Repeat), false) {
+                                self.connect.refresh();
+                            }
+                        }
                     }
                     if let Some(dev) = &active {
                         let card = row(ui, 78.);
@@ -399,13 +500,6 @@ impl Desk {
                         }
                         draw_connect_active(ui, card, dev, swap, (1. - swap) * 6.);
                     }
-                    let others: Vec<connect::DeviceView> = self
-                        .v
-                        .casting
-                        .with_speakers(&cluster.devices)
-                        .into_iter()
-                        .filter(|d| active.as_ref().is_none_or(|a| a.id != d.id))
-                        .collect();
                     if !others.is_empty() {
                         ui.space(4.);
                         let h = row(ui, 24.);
@@ -419,14 +513,10 @@ impl Desk {
                         );
                         for dev in others {
                             let b = row(ui, 58.);
-                            let pending = self
-                                .v
-                                .connect_pending
-                                .as_ref()
-                                .is_some_and(|(id, _)| id == &dev.id)
+                            let direct = dev.id.starts_with("upnp:") || (dev.is_self && self.v.casting.upnp.is_active());
+                            let pending = (!direct && self.v.connect_pending.as_ref().is_some_and(|(id, _)| id == &dev.id))
                                 || self.v.casting.is_starting(&dev.id);
-                            let is_upnp = dev.id.starts_with("upnp:");
-                            let available = (connected || is_upnp) && dev.can_play && !dev.is_offline && dev.can_transfer;
+                            let available = (connected || direct) && dev.can_play && !dev.is_offline && dev.can_transfer;
                             let anim_id = ui.make_id(("connect-row", &dev.id));
                             let sel = ui
                                 .ctx
@@ -509,14 +599,14 @@ impl Desk {
                                 ui.opacity = old;
                             }
                             if r.clicked() && !pending {
-                                if !connected && !is_upnp {
+                                if !connected && !direct {
                                     ui.ctx.toast(Some(Icon::Warning), tr("Spotify Connect is offline."));
                                 } else if dev.is_offline || !available {
                                     ui.ctx.toast(
                                         Some(Icon::Info),
                                         tr("This device can't receive playback."),
                                     );
-                                } else if !is_upnp && !self.v.casting.upnp.is_active() && cluster.active_device_id.is_empty() {
+                                } else if !direct && !self.v.casting.upnp.is_active() && cluster.active_device_id.is_empty() {
                                     ui.ctx.toast(
                                         Some(Icon::Info),
                                         tr("There is no active playback to transfer."),
@@ -1006,6 +1096,32 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlna_tv_and_return_to_pc_do_not_require_a_spotify_device_list() {
+        use mystify_core::cast::Speaker;
+        let mut casting = casting::Casting::default();
+        casting.speakers.push(Speaker::new("Kitchen", "Nest Audio", "199172", [192, 168, 1, 2].into(), 8009).unwrap());
+        assert!(pane_devices(&casting, None, "pc").is_empty());
+        let tv = upnp_cast::test_tv();
+        casting.upnp.devices.push(tv.clone());
+        let rows = pane_devices(&casting, None, "pc");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, connect::DeviceKind::Tv);
+        assert!(rows[0].id.starts_with("upnp:") && rows[0].can_play && rows[0].can_transfer);
+        assert_eq!(pane_devices(&casting, Some(&connect::ClusterView::default()), "pc").len(), 2);
+
+        casting.upnp.active = Some(upnp_cast::ActiveUpnp::new(tv, 1.).0);
+        let mut stale = connect::ClusterView::default();
+        stale.devices.push(connect::DeviceView { id: "pc".into(), is_offline: true, ..Default::default() });
+        for cluster in [None, Some(&stale)] {
+            let rows = pane_devices(&casting, cluster, "pc");
+            let mut local = rows.iter().filter(|d| d.id == "pc");
+            let pc = local.next().unwrap();
+            assert!(pc.is_self && pc.can_play && pc.can_transfer && !pc.is_offline);
+            assert!(local.next().is_none());
+        }
+    }
 
     #[test]
     fn stage_split_allows_larger_cover_and_smaller_lyrics() {

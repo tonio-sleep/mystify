@@ -8,6 +8,23 @@ use mystify_core::readings::{self, LineReading};
 use std::rc::Rc;
 use sung::{attached_supporting_words, focused_row, is_row_active, look_of, looks, next_lyric_transition, next_supporting_transition, rest, rows, Row};
 
+/// Computes the repaint delay for synced lyrics so unfocused visible windows stay
+/// in sync with lyric transitions instead of stalling for 1000 ms, while capping
+/// continuous word/fill sweeps to 30 fps when unfocused, in Energy Saver, or on Low.
+fn lyric_repaint_delay(ms: u64, focused: bool, eco: bool, quality: Quality) -> Option<Duration> {
+    if focused && ms <= 8 && !eco && quality == Quality::Full {
+        return None;
+    }
+    let floor = if !focused || eco || quality == Quality::Low {
+        33
+    } else if quality != Quality::Full {
+        16
+    } else {
+        8
+    };
+    Some(Duration::from_millis(ms.max(floor)))
+}
+
 /// Scale multiplier for the Lyrics → Text size setting (Small / Normal / Large).
 pub fn lyric_scale(size: usize) -> f32 {
     [0.78, 1.0, 1.32][size.min(2)]
@@ -727,21 +744,9 @@ impl Desk {
                 ui.space(tail);
             });
             if let Some(ms) = next.filter(|_| synced && playing) {
-                // Keep unfocused windows quiet; cap focused Medium/Low quality smoothly
-                // instead of spinning at unbounded display refresh.
-                if !ui.ctx.input.focused {
-                    ui.ctx.request_repaint_after(Duration::from_millis(1000));
-                } else if ms <= 8 && !self.extra.eco && ui.ctx.quality == Quality::Full {
-                    ui.ctx.request_repaint();
-                } else {
-                    let floor = if self.extra.eco || ui.ctx.quality == Quality::Low {
-                        33
-                    } else if ui.ctx.quality != Quality::Full {
-                        16
-                    } else {
-                        8
-                    };
-                    ui.ctx.request_repaint_after(Duration::from_millis(ms.max(floor)));
+                match lyric_repaint_delay(ms, ui.ctx.input.focused, self.extra.eco, ui.ctx.quality) {
+                    None => ui.ctx.request_repaint(),
+                    Some(delay) => ui.ctx.request_repaint_after(delay),
                 }
             }
             if follow {
@@ -772,6 +777,20 @@ impl Desk {
 fn lyric_scale_is_strictly_increasing() {
     assert!(lyric_scale(0) < lyric_scale(1) && lyric_scale(1) < lyric_scale(2));
     assert_eq!(lyric_scale(99), lyric_scale(2));
+}
+
+#[test]
+fn unfocused_lyrics_wake_for_transitions_without_1s_stall() {
+    // Active word/fill sweep while unfocused caps smoothly at ~30 fps instead of 1 fps.
+    assert_eq!(lyric_repaint_delay(0, false, false, Quality::Full), Some(Duration::from_millis(33)));
+    assert_eq!(lyric_repaint_delay(12, false, true, Quality::Reduced), Some(Duration::from_millis(33)));
+    // Upcoming line transitions wake on time instead of waiting 1000 ms.
+    assert_eq!(lyric_repaint_delay(180, false, false, Quality::Reduced), Some(Duration::from_millis(180)));
+    assert_eq!(lyric_repaint_delay(2400, false, true, Quality::Low), Some(Duration::from_millis(2400)));
+    // Focused Full quality keeps immediate display-paced repaints during active sweeps.
+    assert_eq!(lyric_repaint_delay(4, true, false, Quality::Full), None);
+    assert_eq!(lyric_repaint_delay(4, true, false, Quality::Reduced), Some(Duration::from_millis(16)));
+    assert_eq!(lyric_repaint_delay(4, true, true, Quality::Full), Some(Duration::from_millis(33)));
 }
 
 #[test]

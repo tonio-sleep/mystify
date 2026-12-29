@@ -247,6 +247,7 @@ fn run(s: &Shared) {
                 continue;
             };
             crop = new;
+            screens.invalidate_stale();
             dirty = true;
         }
         let pause = Duration::from_micros(s.pause_us.load(Relaxed) as u64);
@@ -259,7 +260,7 @@ fn run(s: &Shared) {
             continue;
         }
         let wait = if dirty { Duration::from_millis(1) } else if moving { MOVING } else { IDLE };
-        match screens.poll(wait, pause) {
+        match screens.poll(wait, pause, crop) {
             Ok(new) => dirty |= new,
             Err(_) => {
                 screens = Screens::default();
@@ -346,12 +347,21 @@ impl Screens {
     fn clip(&self, r: RECT) -> Option<RECT> {
         overlap(self.areas.iter().copied().reduce(union)?, r)
     }
+    fn invalidate_stale(&mut self) {
+        for screen in &mut self.open {
+            if screen.kept_stale {
+                screen.kept = None;
+                screen.mips_valid = false;
+                screen.kept_stale = false;
+            }
+        }
+    }
     /// Waits for a change. The first screen does the waiting, so with several it is a short one.
-    fn poll(&mut self, wait: Duration, pause: Duration) -> Result<bool> {
+    fn poll(&mut self, wait: Duration, pause: Duration, crop: RECT) -> Result<bool> {
         let wait = if self.open.len() > 1 { wait.min(pause) } else { wait };
         let mut new = false;
         for (n, screen) in self.open.iter_mut().enumerate() {
-            new |= screen.poll(if n == 0 { wait } else { Duration::ZERO })?;
+            new |= screen.poll(if n == 0 { wait } else { Duration::ZERO }, crop)?;
         }
         Ok(new)
     }
@@ -365,8 +375,21 @@ struct Screen {
     copies: IDXGIOutputDuplication,
     /// The last picture of the whole screen, and the same at half the size.
     kept: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    /// Whether mip level 1 of `kept` already reflects the current level 0 pixels.
+    mips_valid: bool,
+    /// True when an earlier frame outside `crop` was skipped so moving the window refreshes `kept`.
+    kept_stale: bool,
+    /// Reusable DXGI metadata buffers so dirty-rect checks allocate zero bytes per frame.
+    dirty_buf: Vec<RECT>,
+    move_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     /// Where the CPU reads from, with its size.
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+}
+
+/// Returns true when any DXGI dirty or move destination rect intersects `local_crop`.
+fn rects_overlap_crop(local_crop: RECT, dirty: &[RECT], moves: &[DXGI_OUTDUPL_MOVE_RECT]) -> bool {
+    dirty.iter().any(|&r| overlap(r, local_crop).is_some())
+        || moves.iter().any(|m| overlap(m.DestinationRect, local_crop).is_some())
 }
 
 impl Screen {
@@ -387,11 +410,83 @@ impl Screen {
         }
         let (device, gpu) = (device.expect("a device"), gpu.expect("its context"));
         let copies = unsafe { output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device) }?;
-        Ok(Self { area: desc.DesktopCoordinates, turn: desc.Rotation, device, gpu, copies, kept: None, staging: None })
+        Ok(Self {
+            area: desc.DesktopCoordinates,
+            turn: desc.Rotation,
+            device,
+            gpu,
+            copies,
+            kept: None,
+            mips_valid: false,
+            kept_stale: false,
+            dirty_buf: Vec::new(),
+            move_buf: Vec::new(),
+            staging: None,
+        })
     }
 
-    /// Keeps the picture if the screen changed within `wait`.
-    fn poll(&mut self, wait: Duration) -> Result<bool> {
+    /// Checks DXGI frame dirty/move metadata so updates outside `crop` skip all D3D11 GPU copies.
+    fn frame_touches_crop(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO, crop: RECT) -> bool {
+        if self.kept.is_none() || self.turn != DXGI_MODE_ROTATION_IDENTITY {
+            return true;
+        }
+        let Some(part) = overlap(self.area, crop) else {
+            return false;
+        };
+        if info.TotalMetadataBufferSize == 0 {
+            return true;
+        }
+        let local_crop = RECT {
+            left: part.left - self.area.left,
+            top: part.top - self.area.top,
+            right: part.right - self.area.left,
+            bottom: part.bottom - self.area.top,
+        };
+        let mut needed_moves = 0u32;
+        let move_cap = (info.TotalMetadataBufferSize as usize)
+            .div_ceil(std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+            .max(1);
+        if self.move_buf.len() < move_cap {
+            self.move_buf.resize(move_cap, DXGI_OUTDUPL_MOVE_RECT::default());
+        }
+        let move_bytes = (self.move_buf.len() * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
+        let move_ok = unsafe {
+            self.copies
+                .GetFrameMoveRects(move_bytes, self.move_buf.as_mut_ptr(), &mut needed_moves)
+        };
+        if move_ok.is_err() {
+            return true;
+        }
+        let move_count = (needed_moves as usize) / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+
+        let mut needed_dirty = 0u32;
+        let dirty_cap = (info.TotalMetadataBufferSize as usize)
+            .div_ceil(std::mem::size_of::<RECT>())
+            .max(1);
+        if self.dirty_buf.len() < dirty_cap {
+            self.dirty_buf.resize(dirty_cap, RECT::default());
+        }
+        let dirty_bytes = (self.dirty_buf.len() * std::mem::size_of::<RECT>()) as u32;
+        let dirty_ok = unsafe {
+            self.copies
+                .GetFrameDirtyRects(dirty_bytes, self.dirty_buf.as_mut_ptr(), &mut needed_dirty)
+        };
+        if dirty_ok.is_err() {
+            return true;
+        }
+        let dirty_count = (needed_dirty as usize) / std::mem::size_of::<RECT>();
+        if move_count == 0 && dirty_count == 0 {
+            return false;
+        }
+        rects_overlap_crop(
+            local_crop,
+            &self.dirty_buf[..dirty_count.min(self.dirty_buf.len())],
+            &self.move_buf[..move_count.min(self.move_buf.len())],
+        )
+    }
+
+    /// Keeps the picture if the screen changed under `crop` within `wait`.
+    fn poll(&mut self, wait: Duration, crop: RECT) -> Result<bool> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut picture = None;
         match unsafe { self.copies.AcquireNextFrame(wait.as_millis() as u32, &mut info, &mut picture) } {
@@ -399,13 +494,17 @@ impl Screen {
             r => r?,
         }
         // Otherwise only the pointer moved.
-        let new = info.LastPresentTime != 0 || self.kept.is_none();
+        let present_changed = info.LastPresentTime != 0 || self.kept.is_none();
+        let touches = present_changed && self.frame_touches_crop(&info, crop);
+        if present_changed && !touches {
+            self.kept_stale = true;
+        }
         let kept = match picture {
-            Some(picture) if new => self.keep(&picture),
+            Some(picture) if touches => self.keep(&picture),
             _ => Ok(()),
         };
         unsafe { self.copies.ReleaseFrame() }?;
-        kept.map(|()| new)
+        kept.map(|()| touches)
     }
 
     fn keep(&mut self, picture: &IDXGIResource) -> Result<()> {
@@ -428,6 +527,8 @@ impl Screen {
         }
         if let Some((kept, _)) = &self.kept {
             unsafe { self.gpu.CopySubresourceRegion(kept, 0, 0, 0, 0, &picture, 0, None) };
+            self.mips_valid = false;
+            self.kept_stale = false;
         }
         Ok(())
     }
@@ -474,8 +575,9 @@ impl Screen {
         };
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
-            if step == 2 {
+            if step == 2 && !self.mips_valid {
                 self.gpu.GenerateMips(view);
+                self.mips_valid = true;
             }
             self.gpu.CopySubresourceRegion(staging, 0, 0, 0, 0, kept, step - 1, Some(&area));
             self.gpu.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
@@ -568,5 +670,28 @@ mod tests {
         drop(reader);
         assert_eq!(*spare(&mut pool, 8), [1; 8]);
         assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn dirty_and_move_rects_ignore_updates_outside_window_crop() {
+        let crop = r(0, 0, 960, 1080);
+        // HyperTask animating on the right half of a 1920x1080 monitor must not wake Mystify.
+        let right_half = [r(960, 0, 1920, 1080)];
+        assert!(!rects_overlap_crop(crop, &right_half, &[]));
+        assert!(!rects_overlap_crop(crop, &[], &[]));
+        // A dirty rect overlapping the window wakes capture.
+        let overlapping = [r(900, 100, 1100, 300)];
+        assert!(rects_overlap_crop(crop, &overlapping, &[]));
+        // A move rect landing inside the window wakes capture; one outside does not.
+        let move_outside = [DXGI_OUTDUPL_MOVE_RECT {
+            SourcePoint: POINT { x: 1000, y: 0 },
+            DestinationRect: r(1020, 0, 1800, 600),
+        }];
+        let move_inside = [DXGI_OUTDUPL_MOVE_RECT {
+            SourcePoint: POINT { x: 100, y: 0 },
+            DestinationRect: r(120, 0, 500, 400),
+        }];
+        assert!(!rects_overlap_crop(crop, &[], &move_outside));
+        assert!(rects_overlap_crop(crop, &[], &move_inside));
     }
 }

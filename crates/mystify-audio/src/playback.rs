@@ -33,7 +33,9 @@ mod mmcss {
     extern "system" {
         fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> *mut c_void;
         fn AvSetMmThreadPriority(handle: *mut c_void, priority: i32) -> i32;
+        fn AvRevertMmThreadCharacteristics(handle: *mut c_void) -> i32;
     }
+    #[cfg(not(test))]
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentThread() -> *mut c_void;
@@ -82,15 +84,43 @@ mod mmcss {
         }
     }
 
+    impl Drop for Boost {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    AvRevertMmThreadCharacteristics(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    pub struct WorkerBoost(*mut c_void);
+
+    #[cfg(not(test))]
+    impl Drop for WorkerBoost {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    AvRevertMmThreadCharacteristics(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
     /// Decode/resample worker: keep it ahead of ordinary background load. Its
-    /// MMCSS registration lasts for the worker thread's lifetime.
-    pub fn boost_stream_worker() {
+    /// MMCSS registration lasts for the returned guard's lifetime.
+    #[cfg(not(test))]
+    pub fn boost_stream_worker() -> WorkerBoost {
         let handle = register(&AUDIO);
         if handle.is_null() {
             unsafe { SetThreadPriority(GetCurrentThread(), 2); } // THREAD_PRIORITY_HIGHEST
         } else {
             unsafe { AvSetMmThreadPriority(handle, 2); }
         }
+        WorkerBoost(handle)
     }
 }
 
@@ -510,7 +540,7 @@ fn run_stream_producer(
     out_channels: u16,
 ) {
     #[cfg(all(target_os = "windows", not(test)))]
-    mmcss::boost_stream_worker();
+    let _mmcss = mmcss::boost_stream_worker();
     let src_rate = reader.rate as u64;
     let src_ch = reader.channels;
     let dst_ch = out_channels as usize;

@@ -359,7 +359,11 @@ impl Desk {
             right(ui, sub(blur_rect, blur_rect.width() - 52., 0., 52., 34.), &format!("{:.0} px", blur), 13., Weight::Medium, MUTED);
             if blur_r.changed() {
                 self.extra.glass_blur = Some(blur.round());
-                self.save();
+                if blur_r.held {
+                    self.v.color_dirty = true;
+                } else {
+                    self.save();
+                }
             }
             let mut opacity = (self.extra.glass_opacity.unwrap_or(ui.ctx.theme.glass_tint) * 100.).clamp(0., 100.);
             let op_rect = self.setting(ui, tr("Glass opacity"));
@@ -369,7 +373,11 @@ impl Desk {
             right(ui, sub(op_rect, op_rect.width() - 52., 0., 52., 34.), &format!("{:.0}%", opacity), 13., Weight::Medium, MUTED);
             if op_r.changed() {
                 self.extra.glass_opacity = Some((opacity.round() / 100.).clamp(0., 1.));
-                self.save();
+                if op_r.held {
+                    self.v.color_dirty = true;
+                } else {
+                    self.save();
+                }
             }
             if custom_glass {
                 let reset_row = row(ui, 34.);
@@ -384,7 +392,7 @@ impl Desk {
         }
         self.desktop_settings(ui);
 
-        // Custom background image (works in both Liquid Glass and Spotify themes).
+        // Custom background image (works in both Liquid Glass and Mystify layouts).
         ui.space(6.);
         let bg_head = row(ui, 28.);
         self.v.settings_find.mark(ui, bg_head, tr("Custom background"));
@@ -438,7 +446,7 @@ impl Desk {
                 self.jobs.pick_background();
             }
         }
-        settings::setting_hint(ui, tr("Use a custom wallpaper image in both Liquid Glass and Spotify themes."));
+        settings::setting_hint(ui, tr("Use a custom wallpaper image in both Liquid Glass and Mystify layouts."));
     }
 
     pub fn theme_base(&self) -> Base {
