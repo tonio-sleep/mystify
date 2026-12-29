@@ -80,6 +80,7 @@ pub enum Event {
     UpnpError(String, String),
     UpnpStopped(String),
     PictureShared(listening::picture::Shared),
+    HistoryExported(Result<std::path::PathBuf, &'static str>),
     /// Songs played before a restart, the latest first.
     Earlier(Vec<Track>),
     /// The listener's playlists for the menu of a heart, what is in one of them, and the end of it.

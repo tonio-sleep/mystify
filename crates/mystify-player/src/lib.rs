@@ -16,7 +16,7 @@ pub use ab_repeat::{AbRepeat, AbRepeatAction, MIN_AB_GAP_MS};
 
 use loader::{Load, Loaded, Loader};
 use mystify_audio::{DecodedAudio, Loudness, Player as AudioOutput, StreamDecoder};
-pub use mystify_audio::{EQ_BANDS, EQ_FREQUENCIES, EQ_MAX_DB};
+pub use mystify_audio::{EQ_BANDS, EQ_FREQUENCIES, EQ_MAX_DB, PITCH_MAX_SEMITONES};
 pub use mystify_audio::{Blend, Curve, CurvePoint, EqBlend, FilterBlend, VolumeBlend};
 pub use mystify_audio::{eq::{EqConfig, EqEffect, EqShared, BASIC, PRO_FREQ}, Spectrum};
 use mystify_core::catalog::{self, Track};

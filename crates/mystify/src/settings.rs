@@ -3,7 +3,7 @@ use super::*;
 use std::cell::Cell;
 use menus::Menu;
 
-const SHORTCUTS: [(&str, &str); 18] = [
+const SHORTCUTS: [(&str, &str); 24] = [
     ("Space", "Play or pause"),
     ("Ctrl ← →", "Previous or next"),
     ("Shift ← →", "5 seconds back or ahead"),
@@ -18,6 +18,12 @@ const SHORTCUTS: [(&str, &str); 18] = [
     ("Alt ← →", "Back or forward"),
     ("L", "Lyrics"),
     ("Q", "Queue"),
+    ("E", "Equalizer & Pitch Shifter"),
+    ("B", "Add or remove track bookmark"),
+    ("Shift B", "Jump to next track bookmark"),
+    ("[ / ]", "Lower or raise pitch 1 semitone"),
+    ("\\", "Reset pitch shift"),
+    ("V", "Cycle Full-Screen visualizer style"),
     ("F11", "Full screen"),
     ("Esc", "Close"),
     ("Ctrl + −", "Zoom"),

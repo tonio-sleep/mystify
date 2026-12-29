@@ -113,6 +113,19 @@ Drag single songs or multi-selections onto sidebar playlists, **Liked Songs**, o
 | `Ctrl+F` | Filter inside playlist or Settings | `Ctrl+Shift+M` | Toggle compact mini player |
 | `Ctrl+J` | Jump to currently playing track | `F11` | Toggle Full-Screen Mode |
 | `Ctrl+H` | Listening history & stats | `Ctrl+Z` | Undo track removal (within 30 s) |
+| `E` | Equalizer & Pitch Shifter | `B` / `Shift+B` | Save or jump track bookmark |
+| `[` / `]` / `\` | Lower / raise / reset pitch | `V` | Cycle Full-Screen visualizer style |
+
+---
+
+## Added Features
+
+- **Real-Time Pitch & Musical Key Shifter:** Shift audio in real time (`−12` to `+12` semitones) with a dual-tap cubic Hann-windowed granular shifter, interactive 12-key chromatic piano strip with Camelot notation (`1A–12A` / `1B–12B`), **This song** vs **All tracks** scope toggle, and quick keyboard controls (`[`, `]`, `\`).
+- **Studio Spatial Audio & 5 New DSP Effects:** Smooth Left/Right **Stereo Balance**, **Stereo Width** (`0%` Mono to `200%` Extra Wide with one-click **Mono** downmix), 6 additional EQ presets (`Audiophile Warm`, `EDM Club`, `Lo-Fi Chill`, `Nightcore`, `Podcast Clarity`, `Studio Monitor`), and 5 new real-time effects: **Night Mode**, **Vinyl Warmth**, **Concert Hall**, **8D Audio**, and **Vocal Cut (Karaoke)**.
+- **5-Style Full-Screen Audio Visualizer:** Switch between **Bars**, **Mirrored**, **Ribbon**, **Halo**, and **VU Meters** directly from the Full-Screen EQ popover or by pressing `V`.
+- **Listening Streaks, 24-Hour Rhythm & History Export:** View **All time** stats, current & longest listening streaks, peak listening hour, completion rate, and a 24-hour listening distribution chart, plus one-click **Export CSV** and **Export JSON** to Downloads.
+- **4 New Built-In Themes:** **Obsidian OLED**, **Cyberpunk**, **Matcha**, and **Sakura** added to the Theme Gallery (all contrast-verified).
+- **Track Timestamp Bookmarks:** Press `B` to pin timestamps on any song (clickable markers appear on the seek bar) and `Shift+B` to jump between saved moments.
 
 ---
 

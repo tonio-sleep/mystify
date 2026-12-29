@@ -348,6 +348,33 @@ impl Desk {
             )
         });
         ui.ctx.access_label(r.id, tr("Seek"));
+        // Render clickable track bookmark pins along the seek track when present.
+        let mut jumped_bookmark: Option<u64> = None;
+        if self.audio.duration_ms > 0 {
+            if let Some(uri) = self.audio.now_playing.as_ref().map(|t| t.uri.clone()) {
+                let marks = self.extra.bookmarks(&uri).to_vec();
+                if !marks.is_empty() {
+                    let inset = if ui.ctx.theme.flat.is_some() { 6. } else { 37. * 0.52 * 0.5 };
+                    let track_w = (r.rect.width() - inset * 2.).max(1.);
+                    for (idx, bm_ms) in marks.into_iter().enumerate() {
+                        let frac = (bm_ms as f32 / duration as f32).clamp(0., 1.);
+                        let x = r.rect.left() + inset + frac * track_w;
+                        let pin = Rect::from_center_size(vec2(x, r.rect.center().y - 7.), vec2(8., 8.));
+                        let tip = format!("{} · {}", tr("Bookmark"), format_ms(bm_ms));
+                        let (bm_hit, bm_h) = hit(ui, ("seek-bm", idx, bm_ms), pin.expand(3.), &tip);
+                        let col = accent_color().lerp(WHITE, 0.25 + 0.45 * bm_h);
+                        ui.painter().fill(pin, Corner::Capsule, col);
+                        ui.painter().stroke(pin, Corner::Capsule, 1., Color::black(0.45));
+                        if bm_hit.hovered {
+                            tooltip(ui.ctx, bm_hit.id, pin, &tip);
+                        }
+                        if bm_hit.clicked() {
+                            jumped_bookmark = Some(bm_ms);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(p) = r.pointer.filter(|_| r.hovered && !r.held && self.audio.duration_ms > 0) {
             // Match the travel of the thumb in rust-glass, including its half-width.
             let inset = if ui.ctx.theme.flat.is_some() { 6. } else { 37. * 0.52 * 0.5 };
@@ -355,13 +382,18 @@ impl Desk {
             let anchor = rect(p.x, b.top(), 1., b.height());
             tooltip(ui.ctx, r.id, anchor, &format_ms(at));
         }
-        if r.held {
-            self.v.seek = Some(pos)
-        }
-        if r.released || r.changed && !r.held {
+        if let Some(bm_ms) = jumped_bookmark {
             self.v.seek = None;
-            if duration > 0 {
-                self.seek_active((duration as f32 * pos) as u64)
+            self.seek_active(bm_ms);
+        } else {
+            if r.held {
+                self.v.seek = Some(pos)
+            }
+            if r.released || r.changed && !r.held {
+                self.v.seek = None;
+                if duration > 0 {
+                    self.seek_active((duration as f32 * pos) as u64)
+                }
             }
         }
         center(
@@ -384,6 +416,63 @@ impl Desk {
             format!("−{}", format_ms(duration.saturating_sub((duration as f32 * pos) as u64)))
         } else { format_ms(duration) };
         center(ui, time, &label, 12., Weight::Medium, MUTED.lerp(text_color(), h))
+    }
+
+    pub fn toggle_track_bookmark(&mut self, ctx: &mut Context) {
+        let Some(track) = &self.audio.now_playing else {
+            ctx.toast(Some(Icon::Info), tr("Nothing is playing"));
+            return;
+        };
+        if self.audio.duration_ms == 0 {
+            return;
+        }
+        let uri = track.uri.clone();
+        let pos = self.audio.position_ms.min(self.audio.duration_ms);
+        let added = self.extra.toggle_bookmark(&uri, pos);
+        self.save();
+        let ts = format_ms(pos);
+        let msg = if added {
+            format!("{} · {ts}", tr("Bookmark saved"))
+        } else {
+            format!("{} · {ts}", tr("Bookmark removed"))
+        };
+        ctx.toast(Some(Icon::Check), msg);
+        ctx.request_repaint();
+    }
+
+    pub fn jump_next_bookmark(&mut self, ctx: &mut Context) {
+        let Some(track) = &self.audio.now_playing else {
+            ctx.toast(Some(Icon::Info), tr("Nothing is playing"));
+            return;
+        };
+        let uri = track.uri.clone();
+        if let Some(target) = self.extra.next_bookmark(&uri, self.audio.position_ms) {
+            self.seek_active(target);
+            ctx.toast(Some(Icon::Clock), format!("{} · {}", tr("Bookmark"), format_ms(target)));
+        } else {
+            ctx.toast(Some(Icon::Info), tr("No bookmarks on this track (press B to add)"));
+        }
+    }
+
+    pub fn nudge_pitch(&mut self, ctx: &mut Context, delta: f32) {
+        let next = (self.extra.eq_pitch_semitones.round() + delta).clamp(-12., 12.);
+        if (next - self.extra.eq_pitch_semitones).abs() > 0.01 {
+            self.extra.eq_pitch_semitones = next;
+            self.player.equalizer().configure(self.extra.eq_config());
+            self.save();
+        }
+        ctx.toast(Some(Icon::Sliders), format!("{} · {}", tr("Pitch"), equalizer::pitch_key_label(self.extra.eq_pitch_semitones)));
+        ctx.request_repaint();
+    }
+
+    pub fn reset_pitch(&mut self, ctx: &mut Context) {
+        if self.extra.eq_pitch_semitones.abs() > 0.01 {
+            self.extra.eq_pitch_semitones = 0.;
+            self.player.equalizer().configure(self.extra.eq_config());
+            self.save();
+        }
+        ctx.toast(Some(Icon::Sliders), format!("{} · {}", tr("Pitch"), equalizer::pitch_key_label(0.)));
+        ctx.request_repaint();
     }
     fn remote_volume_locked(&self) -> bool {
         self.remote_target().is_some_and(|id| {

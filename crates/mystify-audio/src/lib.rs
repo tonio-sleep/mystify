@@ -14,7 +14,7 @@ mod spectrum;
 pub mod text;
 pub use spectrum::Spectrum;
 
-pub use eq::{EqShared, EQ_BANDS, EQ_FREQUENCIES, EQ_MAX_DB};
+pub use eq::{EqShared, EQ_BANDS, EQ_FREQUENCIES, EQ_MAX_DB, PITCH_MAX_SEMITONES};
 pub use flac::decode_flac;
 pub use growing::GrowingAudio;
 pub use local::{decode_file, decode_file_bytes, probe_info, AudioInfo, StreamDecoder};

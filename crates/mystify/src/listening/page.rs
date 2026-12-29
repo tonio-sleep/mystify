@@ -13,6 +13,7 @@ enum Period {
     Week,
     Month,
     Year(i64),
+    AllTime,
 }
 
 impl Period {
@@ -23,6 +24,7 @@ impl Period {
             Self::Week => today - weekday(today)..today + 1,
             Self::Month => days_from_civil(year, month, 1)..today + 1,
             Self::Year(y) => days_from_civil(y, 1, 1)..days_from_civil(y + 1, 1, 1),
+            Self::AllTime => i64::MIN..i64::MAX,
         }
     }
 }
@@ -43,6 +45,11 @@ fn weekday(day: i64) -> i64 {
 fn date(day: i64) -> String {
     let (y, m, d) = civil_from_days(day);
     i18n::numeric_date(Some(y), m as u32, d as u32)
+}
+
+fn iso_date(day: i64) -> String {
+    let (y, m, d) = civil_from_days(day);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 fn day_heading(day: i64, today: i64) -> String {
@@ -101,10 +108,112 @@ struct Stats {
     unique_artists: usize,
     unique_songs: usize,
     days: BTreeMap<i64, u64>,
+    hourly_ms: [u64; 24],
+    current_streak: u64,
+    longest_streak: u64,
     songs: Vec<RankedItem>,
     artists: Vec<RankedItem>,
     playlists: Vec<RankedItem>,
     skipped: Vec<RankedItem>,
+}
+
+/// Returns `(current_streak_days, longest_streak_days)` from a map of active listening days.
+fn compute_streaks(days: &BTreeMap<i64, u64>, today: i64) -> (u64, u64) {
+    let mut longest = 0u64;
+    let mut run = 0u64;
+    let mut prev: Option<i64> = None;
+    for (&day, &ms) in days {
+        if ms == 0 {
+            continue;
+        }
+        if prev == Some(day - 1) {
+            run += 1;
+        } else {
+            run = 1;
+        }
+        longest = longest.max(run);
+        prev = Some(day);
+    }
+    let anchor = if days.get(&today).copied().unwrap_or(0) > 0 {
+        Some(today)
+    } else if days.get(&(today - 1)).copied().unwrap_or(0) > 0 {
+        Some(today - 1)
+    } else {
+        None
+    };
+    let mut current = 0u64;
+    if let Some(mut cursor) = anchor {
+        while days.get(&cursor).copied().unwrap_or(0) > 0 {
+            current += 1;
+            cursor -= 1;
+        }
+    }
+    (current, longest)
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_owned()
+    }
+}
+
+fn export_history_csv(plays: &VecDeque<Play>) -> String {
+    let mut out = String::from("date,time,title,artists,source,heard_ms,duration_ms,skipped,uri\n");
+    for p in plays {
+        let day = iso_date(p.day);
+        let time = format!("{:02}:{:02}", p.minute / 60, p.minute % 60);
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{}\n",
+            day,
+            time,
+            csv_escape(&p.title),
+            csv_escape(&p.artist_names()),
+            csv_escape(&p.source),
+            p.heard_ms,
+            p.duration_ms,
+            p.skipped,
+            csv_escape(&p.uri),
+        ));
+    }
+    out
+}
+
+fn export_history_json(plays: &VecDeque<Play>) -> Result<String, String> {
+    serde_json::to_string_pretty(plays).map_err(|e| e.to_string())
+}
+
+impl Jobs {
+    pub fn export_history(&self, content: String, ext: &'static str) {
+        let j = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = (|| -> Result<std::path::PathBuf, String> {
+                let folder = offline::default_download_dir();
+                std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+                let stamp = iso_date(local_time().0);
+                let path = folder.join(format!("Mystify-Listening-History-{stamp}.{ext}"));
+                std::fs::write(&path, content).map_err(|e| e.to_string())?;
+                Ok(path)
+            })();
+            j.send(Event::HistoryExported(result.map_err(|error| {
+                eprintln!("history export: {error}");
+                tr("Couldn't export listening history. Check disk space and permissions.")
+            })));
+        });
+    }
+}
+
+impl Desk {
+    pub(crate) fn history_exported(&mut self, ctx: &mut Context, result: Result<std::path::PathBuf, &'static str>) {
+        match result {
+            Ok(path) => {
+                ctx.toast(Some(Icon::Check), tr("Listening history exported to Downloads"));
+                css::open_folder(&path);
+            }
+            Err(message) => ctx.toast(Some(Icon::Warning), message),
+        }
+    }
 }
 
 fn rank_items<K>(items: HashMap<K, RankedItem>) -> Vec<RankedItem> {
@@ -125,6 +234,20 @@ fn rank_items<K>(items: HashMap<K, RankedItem>) -> Vec<RankedItem> {
 }
 
 impl Stats {
+    fn peak_hour(&self) -> Option<usize> {
+        self.hourly_ms
+            .iter()
+            .enumerate()
+            .filter(|(_, &ms)| ms > 0)
+            .max_by_key(|(_, &ms)| ms)
+            .map(|(h, _)| h)
+    }
+
+    fn completion_pct(&self) -> Option<u64> {
+        let total = self.plays + self.skips;
+        (total > 0).then(|| (self.plays * 100 + total / 2) / total)
+    }
+
     fn build(log: &VecDeque<Play>, period: Period, today: i64) -> Self {
         let range = period.days(today);
         let mut stats = Self::default();
@@ -138,6 +261,8 @@ impl Stats {
                 continue;
             }
             stats.heard += p.heard_ms;
+            let hour = ((p.minute / 60) as usize).min(23);
+            stats.hourly_ms[hour] += p.heard_ms;
             let make_song = || RankedItem {
                 uri: p.uri.clone(),
                 title: p.title.clone(),
@@ -196,6 +321,9 @@ impl Stats {
                 }
             }
         }
+        let (current_streak, longest_streak) = compute_streaks(&stats.days, today);
+        stats.current_streak = current_streak;
+        stats.longest_streak = longest_streak;
         stats.unique_songs = songs.len();
         stats.unique_artists = artists.len();
         stats.songs = rank_items(songs);
@@ -213,6 +341,10 @@ impl Stats {
             Period::Week => (tr("This week").into(), format!("{} – {}", date(first), date(last))),
             Period::Month => (tr("This month").into(), format!("{} – {}", date(first), date(last))),
             Period::Year(y) => (y.to_string(), tr("Year recap").into()),
+            Period::AllTime => {
+                let first_day = self.days.first_key_value().map_or(today, |(&d, _)| d);
+                (tr("All time").into(), format!("{} – {}", date(first_day), date(today)))
+            }
         };
         Picture {
             title,
@@ -483,6 +615,9 @@ impl Clone for Stats {
             unique_artists: self.unique_artists,
             unique_songs: self.unique_songs,
             days: self.days.clone(),
+            hourly_ms: self.hourly_ms,
+            current_streak: self.current_streak,
+            longest_streak: self.longest_streak,
             songs: self.songs.clone(),
             artists: self.artists.clone(),
             playlists: self.playlists.clone(),
@@ -943,13 +1078,14 @@ impl Desk {
                 Period::Year(_) => Period::Year(y),
                 p => p,
             };
-            let periods = [Period::Today, Period::Week, Period::Month, Period::Year(y)];
-            let choices = [tr("Today"), tr("This week"), tr("This month"), tr("Year recap")];
-            let chip_cols = if w >= 420. { 4 } else { 2 };
-            let chips_w = w.min(500.);
-            let chips_rect = row(ui, if chip_cols == 4 { 34. } else { 72. });
+            let periods = [Period::Today, Period::Week, Period::Month, Period::Year(y), Period::AllTime];
+            let choices = [tr("Today"), tr("This week"), tr("This month"), tr("Year recap"), tr("All time")];
+            let chip_cols = if w >= 540. { 5 } else if w >= 320. { 3 } else { 2 };
+            let chips_w = w.min(620.);
+            let chip_rows = (periods.len() + chip_cols - 1) / chip_cols;
+            let chips_rect = row(ui, chip_rows as f32 * 38. - 4.);
             ui.in_rect("history-range-wrap", sub(chips_rect, 0., 0., chips_w, chips_rect.height()), |ui| {
-                for (i, a) in cells(ui, 4, chip_cols, vec2(6., 6.), 32.) {
+                for (i, a) in cells(ui, periods.len(), chip_cols, vec2(6., 6.), 32.) {
                     if chip(ui, ("history-range", i), a, choices[i], 13., selected == periods[i]) {
                         log.page.period = periods[i];
                         log.page.calendar = None;
@@ -994,18 +1130,46 @@ impl Desk {
         }
 
         let mut shared = None;
-        if stats.plays > 0 {
+        let mut export_fmt: Option<&'static str> = None;
+        if stats.plays > 0 || !self.v.listening.plays.is_empty() {
             ui.space(6.);
             ui.horizontal(|ui| {
-                for (label, i, copy) in [(tr("Save as picture"), Icon::Photo, false), (tr("Copy picture"), Icon::Copy, true)] {
-                    if action(ui, label, i, false) {
-                        shared = Some((stats.picture(period, today), copy));
+                if stats.plays > 0 {
+                    for (label, i, copy) in [(tr("Save as picture"), Icon::Photo, false), (tr("Copy picture"), Icon::Copy, true)] {
+                        if action(ui, label, i, false) {
+                            shared = Some((stats.picture(period, today), copy));
+                        }
+                        ui.space(8.);
+                    }
+                }
+                if !self.v.listening.plays.is_empty() {
+                    if action(ui, tr("Export CSV"), Icon::Download, false) {
+                        export_fmt = Some("csv");
                     }
                     ui.space(8.);
+                    if action(ui, tr("Export JSON"), Icon::Download, false) {
+                        export_fmt = Some("json");
+                    }
                 }
             });
         }
+        if let Some(fmt) = export_fmt {
+            match fmt {
+                "csv" => {
+                    let csv = export_history_csv(&self.v.listening.plays);
+                    self.jobs.export_history(csv, "csv");
+                }
+                _ => match export_history_json(&self.v.listening.plays) {
+                    Ok(json) => self.jobs.export_history(json, "json"),
+                    Err(_) => ui.ctx.toast(Some(Icon::Warning), tr("Couldn't format listening history as JSON.")),
+                },
+            }
+        }
         para(ui, tr("Listening time includes skipped songs. Only plays without a skip count toward favorites."));
+
+        // Listening streaks & 24-hour listening rhythm card.
+        rhythm_card(ui, &stats);
+        ui.space(6.);
 
         // Structured 2-column ranked cards with artwork pictures.
         let gap = 12.;
@@ -1071,6 +1235,72 @@ impl Desk {
         }
         shared
     }
+}
+
+fn rhythm_card(ui: &mut Ui, stats: &Stats) {
+    let total_h = CARD_PAD * 2. + 26. + 8. + 46. + 10. + 82. + 20.;
+    let card_rect = row(ui, total_h);
+    card_frame(ui, card_rect, 16.);
+    let inner = card_rect.shrink(CARD_PAD);
+    ui.in_rect("history-rhythm-card", inner, |ui| {
+        let head = row(ui, 26.);
+        ui.painter().icon(vec2(head.left() + 10., head.center().y), 16., Icon::Clock, accent_color());
+        text(ui, sub(head, 28., 0., head.width() - 28., 26.), tr("Listening rhythm & streaks"), 15.5, Weight::Bold, text_color());
+        ui.space(4.);
+
+        let streak_now = format!("{} d", stats.current_streak);
+        let streak_best = format!("{} d", stats.longest_streak);
+        let peak = stats.peak_hour().map_or_else(|| "—".to_owned(), |h| format!("{h:02}:00"));
+        let completion = stats.completion_pct().map_or_else(|| "—".to_owned(), |p| format!("{p}%"));
+        let metrics = [
+            (tr("Current streak"), streak_now),
+            (tr("Best streak"), streak_best),
+            (tr("Peak hour"), peak),
+            (tr("Completion"), completion),
+        ];
+        let cols = if inner.width() >= 420. { 4 } else { 2 };
+        for (i, a) in cells(ui, 4, cols, vec2(8., 6.), 42.) {
+            ui.painter().fill(a, 10., tone(0.04));
+            center(ui, sub(a, 4., 4., a.width() - 8., 15.), metrics[i].0, 11., Weight::Medium, muted_color());
+            center(ui, sub(a, 4., 19., a.width() - 8., 20.), &metrics[i].1, 14.5, Weight::Bold, text_color());
+        }
+        ui.space(8.);
+
+        // 24-hour listening distribution bar chart.
+        let chart = row(ui, 78.);
+        let max_ms = stats.hourly_ms.iter().copied().max().unwrap_or(1).max(1) as f32;
+        let gap = 4.;
+        let bar_w = ((chart.width() - gap * 23.) / 24.).max(3.);
+        let peak_h = stats.peak_hour();
+        for h in 0..24usize {
+            let ms = stats.hourly_ms[h];
+            let frac = (ms as f32 / max_ms).clamp(0., 1.);
+            let bar_h = if ms > 0 { (frac * (chart.height() - 10.)).max(4.) } else { 2. };
+            let x = chart.left() + h as f32 * (bar_w + gap);
+            let hit_rect = rect(x, chart.top(), bar_w, chart.height());
+            let bar_rect = rect(x, chart.bottom() - bar_h, bar_w, bar_h);
+            let is_peak = peak_h == Some(h);
+            let col = if ms == 0 {
+                tone(0.08)
+            } else if is_peak {
+                accent_color()
+            } else {
+                accent_color().fade(0.32 + 0.52 * frac)
+            };
+            ui.painter().fill(bar_rect, Corner::Capsule, col);
+            let tip = format!("{h:02}:00–{:02}:00 · {}", (h + 1) % 24, duration(ms));
+            let (r, _) = hit(ui, ("history-hour", h), hit_rect, &tip);
+            if r.hovered {
+                ui.painter().fill(bar_rect, Corner::Capsule, WHITE.fade(0.22));
+                tooltip(ui.ctx, r.id, hit_rect, &tip);
+            }
+        }
+        let axis = row(ui, 18.);
+        for (h, label) in [(0usize, "00:00"), (6, "06:00"), (12, "12:00"), (18, "18:00"), (23, "23:00")] {
+            let x = (axis.width() * h as f32 / 23.).clamp(0., (axis.width() - 38.).max(0.));
+            text(ui, sub(axis, x, 0., 40., 18.), label, 11., Weight::Regular, muted_color());
+        }
+    });
 }
 
 fn calendar_card(ui: &mut Ui, stats: &Stats, month: &mut Option<i64>, today: i64) -> Option<i64> {
@@ -1402,5 +1632,45 @@ mod tests {
         assert_eq!(page.ensure_layout(&log).total_heard_ms, 0);
         page.progress(10, 5_000, 1);
         assert_eq!(page.timeline_rows.as_ref().unwrap().total_heard_ms, 0);
+    }
+
+    #[test]
+    fn streaks_hourly_rhythm_all_time_and_exports_work() {
+        let today = days_from_civil(2026, 12, 28);
+        let mut p1 = song("Midnight, \"Echo\"", today - 10);
+        p1.minute = 22 * 60 + 15;
+        p1.heard_ms = 120_000;
+        let mut p2 = song("Morning Light", today - 9);
+        p2.minute = 8 * 60;
+        p2.heard_ms = 60_000;
+        let mut p3 = song("Night Drive", today - 8);
+        p3.minute = 22 * 60 + 45;
+        p3.heard_ms = 90_000;
+        let mut p4 = song("Yesterday Song", today - 1);
+        p4.minute = 22 * 60 + 5;
+        p4.heard_ms = 45_000;
+        let mut p5 = song("Today Skip", today);
+        p5.minute = 14 * 60;
+        p5.heard_ms = 10_000;
+        p5.skipped = true;
+        let log = VecDeque::from([p1, p2, p3, p4, p5]);
+
+        let stats = Stats::build(&log, Period::AllTime, today);
+        assert_eq!(stats.plays, 4);
+        assert_eq!(stats.skips, 1);
+        assert_eq!(stats.completion_pct(), Some(80));
+        assert_eq!(stats.peak_hour(), Some(22));
+        assert_eq!(stats.hourly_ms[22], 255_000);
+        assert_eq!(stats.current_streak, 2);
+        assert_eq!(stats.longest_streak, 3);
+
+        let csv = export_history_csv(&log);
+        assert!(csv.starts_with("date,time,title,artists,source,heard_ms,duration_ms,skipped,uri\n"));
+        assert!(csv.contains("\"Midnight, \"\"Echo\"\"\""));
+        assert!(csv.contains("2026-12-28,14:00,Today Skip"));
+
+        let json = export_history_json(&log).unwrap();
+        let roundtrip: Vec<Play> = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.len(), 5);
     }
 }

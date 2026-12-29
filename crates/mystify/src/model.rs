@@ -1030,6 +1030,9 @@ pub struct Extras {
     /// Optional subtle live audio frequency visualizer shown in Full-Screen Mode.
     #[serde(default)]
     pub stage_visualizer: bool,
+    /// Visual style of the Full-Screen Mode audio visualizer.
+    #[serde(default)]
+    pub stage_visualizer_style: VisualizerStyle,
     /// Legacy zoom in tens of percentage points relative to 100%.
     pub zoom: i8,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1087,6 +1090,9 @@ pub struct Extras {
     /// Per-track lyric timing adjustments in milliseconds, keyed by track URI (added to global `offset`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub track_offsets: HashMap<String, i32>,
+    /// Saved timestamp bookmarks in milliseconds per track URI (sorted ascending).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub track_bookmarks: HashMap<String, Vec<u64>>,
     pub lyric_mode: LyricMode,
     /// Kana above kanji.
     #[serde(default)]
@@ -1120,6 +1126,18 @@ pub struct Extras {
         deserialize_with = "crate::equalizer::deserialize_effect_index"
     )]
     pub eq_effect: u8,
+    /// Real-time pitch shift in semitones (`-12.0..=12.0`).
+    #[serde(default)]
+    pub eq_pitch_semitones: f32,
+    /// When true, pitch shift resets back to 0 semitones on track change.
+    #[serde(default)]
+    pub eq_pitch_per_track: bool,
+    /// Left/right stereo balance (`-1.0` full Left, `0.0` Center, `+1.0` full Right).
+    #[serde(default)]
+    pub eq_balance: f32,
+    /// Stereo width (`0.0` Mono, `1.0` Natural, `2.0` Extra Wide). `None` means natural (`1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq_stereo_width: Option<f32>,
     pub eq_saved: Vec<(String, equalizer::Curve)>,
     pub eq_devices: HashMap<String, equalizer::Profile>,
     pub eq_name: Option<String>,
@@ -1141,6 +1159,39 @@ pub struct Extras {
     /// Folder track downloads are saved to. `None` means the system Downloads folder.
     #[serde(default)]
     pub download_dir: Option<String>,
+}
+/// Visual styles for the Full-Screen Mode live audio visualizer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualizerStyle {
+    #[default]
+    Bars,
+    Mirrored,
+    Ribbon,
+    Halo,
+    VuMeters,
+}
+impl VisualizerStyle {
+    pub const ALL: [Self; 5] = [
+        Self::Bars,
+        Self::Mirrored,
+        Self::Ribbon,
+        Self::Halo,
+        Self::VuMeters,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bars => "Bars",
+            Self::Mirrored => "Mirrored",
+            Self::Ribbon => "Ribbon",
+            Self::Halo => "Halo",
+            Self::VuMeters => "VU Meters",
+        }
+    }
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
 }
 fn normal_size() -> usize {
     1
@@ -1175,8 +1226,52 @@ pub const EQ_PRESETS: &[(&str, [f32; EQ_BANDS])] = &[
     ("Treble Booster", [0.0, 0.0, 0.0, 1.0, 3.0, 5.0]),
     ("Treble Reducer", [0.0, 0.0, 0.0, -2.0, -3.0, -3.0]),
     ("Vocal Booster", [-1.0, -2.0, 0.0, 3.0, 3.0, 2.0]),
+    ("Audiophile Warm", [2.5, 1.5, 0.5, 0.0, 1.0, 2.0]),
+    ("EDM Club", [6.0, 4.5, 0.0, -1.0, 2.5, 4.5]),
+    ("Lo-Fi Chill", [2.0, 3.0, 1.5, -1.0, -2.5, -4.0]),
+    ("Nightcore", [1.5, 0.5, 0.0, 1.5, 3.5, 5.0]),
+    ("Podcast Clarity", [-3.5, -2.0, 1.0, 3.5, 3.0, 0.5]),
+    ("Studio Monitor", [0.5, 0.0, -0.5, 0.0, 0.5, 1.0]),
 ];
 impl Extras {
+    pub const MAX_BOOKMARKS_PER_TRACK: usize = 12;
+
+    pub fn bookmarks(&self, uri: &str) -> &[u64] {
+        self.track_bookmarks.get(uri).map_or(&[], Vec::as_slice)
+    }
+
+    /// Adds a bookmark at `ms`, or removes an existing bookmark within 2 seconds of `ms`.
+    /// Returns `true` if added, `false` if removed.
+    pub fn toggle_bookmark(&mut self, uri: &str, ms: u64) -> bool {
+        let list = self.track_bookmarks.entry(uri.to_owned()).or_default();
+        if let Some(pos) = list.iter().position(|&b| b.abs_diff(ms) <= 2_000) {
+            list.remove(pos);
+            if list.is_empty() {
+                self.track_bookmarks.remove(uri);
+            }
+            return false;
+        }
+        if list.len() >= Self::MAX_BOOKMARKS_PER_TRACK {
+            list.remove(0);
+        }
+        list.push(ms);
+        list.sort_unstable();
+        list.dedup();
+        true
+    }
+
+    /// Returns the next bookmark after `current_ms` (wrapping to the first bookmark).
+    pub fn next_bookmark(&self, uri: &str, current_ms: u64) -> Option<u64> {
+        let list = self.bookmarks(uri);
+        if list.is_empty() {
+            return None;
+        }
+        list.iter()
+            .copied()
+            .find(|&b| b > current_ms + 1_500)
+            .or_else(|| list.first().copied())
+    }
+
     pub fn crossfade_secs(&self) -> u8 {
         if self.crossfade_length == 0 { 5 } else { self.crossfade_length.min(MAX_CROSSFADE) }
     }

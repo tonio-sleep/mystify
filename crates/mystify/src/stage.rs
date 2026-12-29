@@ -28,8 +28,8 @@ pub struct Stage {
 /// Computes the anchored rect for the compact Full-Screen Equalizer popover.
 fn stage_eq_popup_rect(screen: Rect, anchor: Rect) -> Rect {
     let bounds = screen.shrink(12.);
-    let pw = 424.0_f32.min(bounds.width().max(260.));
-    let ph = 330.0_f32.min(bounds.height().max(240.));
+    let pw = 446.0_f32.min(bounds.width().max(260.));
+    let ph = 368.0_f32.min(bounds.height().max(240.));
     let px = (anchor.center().x - pw * 0.5).clamp(bounds.left(), (bounds.right() - pw).max(bounds.left()));
     let py = (anchor.top() - ph - 10.).clamp(bounds.top(), (bounds.bottom() - ph).max(bounds.top()));
     rect(px, py, pw, ph)
@@ -165,7 +165,12 @@ impl Desk {
             self.v.bar_old = self.audio.now_playing.clone();
             self.v.bar_sign = sign;
             self.v.bar_since = ctx.time;
-            self.v.seek = None
+            self.v.seek = None;
+            if self.extra.eq_pitch_per_track && self.extra.eq_pitch_semitones.abs() > 0.01 {
+                self.extra.eq_pitch_semitones = 0.;
+                self.player.equalizer().configure(self.extra.eq_config());
+                self.save();
+            }
         } else if self.audio.position_ms > 2000 && next.position_ms < 500 {
             self.v.stage.requested = 0
         }

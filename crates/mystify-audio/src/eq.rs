@@ -12,6 +12,8 @@ pub const PRO_FREQ: [f32; 12] = [
 pub const BASIC: [usize; 6] = [1, 3, 5, 7, 8, 11];
 const Q: f64 = 1.15;
 
+pub const PITCH_MAX_SEMITONES: f32 = 12.;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EqEffect {
     #[default]
@@ -23,11 +25,16 @@ pub enum EqEffect {
     Echo,
     Chorus,
     Reverb,
+    NightMode,
+    VinylWarmth,
+    ConcertHall,
+    EightD,
+    Karaoke,
 }
 
 impl EqEffect {
     /// Stable order used by the UI and persisted settings.
-    pub const ALL: [EqEffect; 8] = [
+    pub const ALL: [EqEffect; 13] = [
         EqEffect::None,
         EqEffect::Underwater,
         EqEffect::UnderwaterWave,
@@ -36,6 +43,11 @@ impl EqEffect {
         EqEffect::Echo,
         EqEffect::Chorus,
         EqEffect::Reverb,
+        EqEffect::NightMode,
+        EqEffect::VinylWarmth,
+        EqEffect::ConcertHall,
+        EqEffect::EightD,
+        EqEffect::Karaoke,
     ];
     pub fn from_index(index: usize) -> Self {
         Self::ALL.get(index).copied().unwrap_or(EqEffect::None)
@@ -53,17 +65,42 @@ impl EqEffect {
             EqEffect::Echo => "Echo",
             EqEffect::Chorus => "Chorus",
             EqEffect::Reverb => "Reverb",
+            EqEffect::NightMode => "Night Mode",
+            EqEffect::VinylWarmth => "Vinyl Warmth",
+            EqEffect::ConcertHall => "Concert Hall",
+            EqEffect::EightD => "8D Audio",
+            EqEffect::Karaoke => "Vocal Cut",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EqConfig {
     pub enabled: bool,
     pub gains: [f32; 12],
     /// None enables automatic headroom. Some(0) leaves the level unchanged.
     pub preamp: Option<f32>,
     pub effect: EqEffect,
+    /// Real-time pitch shift in semitones (`-12.0..=12.0`). `0.0` is bit-transparent bypass.
+    pub pitch_semitones: f32,
+    /// Stereo left/right balance (`-1.0` full Left, `0.0` Center, `+1.0` full Right).
+    pub balance: f32,
+    /// Stereo width (`0.0` Mono, `1.0` Natural stereo, `2.0` Extra wide).
+    pub stereo_width: f32,
+}
+
+impl Default for EqConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            gains: [0.; 12],
+            preamp: None,
+            effect: EqEffect::None,
+            pitch_semitones: 0.,
+            balance: 0.,
+            stereo_width: 1.,
+        }
+    }
 }
 
 fn finite(v: f32) -> f32 {
@@ -89,6 +126,13 @@ impl EqConfig {
     fn sanitized(mut self) -> Self {
         self.gains = self.gains.map(|v| finite(v).clamp(-EQ_MAX_DB, EQ_MAX_DB));
         self.preamp = self.preamp.map(|v| finite(v).clamp(-18., 6.));
+        self.pitch_semitones = finite(self.pitch_semitones).clamp(-PITCH_MAX_SEMITONES, PITCH_MAX_SEMITONES);
+        self.balance = finite(self.balance).clamp(-1., 1.);
+        self.stereo_width = if self.stereo_width.is_finite() {
+            self.stereo_width.clamp(0., 2.)
+        } else {
+            1.
+        };
         self
     }
     // Squared magnitude of the same cascade used for playback. Compute off
@@ -274,6 +318,7 @@ const WATER_WAVE_CUTOFF: f32 = 560.;
 const WATER_LFO_HZ: f32 = 0.27;
 const WATER_DEPTH: f32 = 0.24;
 const CHORUS_LFO_HZ: f64 = 0.55;
+const EIGHT_D_LFO_HZ: f64 = 0.14;
 const WATER_Q1: f32 = 1.08;
 const WATER_Q2: f32 = 0.72;
 
@@ -285,7 +330,7 @@ struct DelayLine {
 impl DelayLine {
     fn new(max: usize) -> Self {
         Self {
-            buf: vec![0.; max.max(4)],
+            buf: vec![0.; max.max(8)],
             pos: 0,
         }
     }
@@ -307,6 +352,30 @@ impl DelayLine {
         let frac = p - p.floor();
         self.buf[i0] + (self.buf[i1] - self.buf[i0]) * frac
     }
+    /// Catmull-Rom cubic interpolation for clean, low-aliasing pitch shifting.
+    #[inline]
+    fn read_cubic(&self, delay: f32) -> f32 {
+        let len = self.buf.len();
+        let delay = delay.clamp(2., (len - 3) as f32);
+        let mut p = self.pos as f32 - delay;
+        while p < 0. {
+            p += len as f32;
+        }
+        let i1 = (p.floor() as usize) % len;
+        let t = p - p.floor();
+        let i0 = (i1 + len - 1) % len;
+        let i2 = (i1 + 1) % len;
+        let i3 = (i1 + 2) % len;
+        let y0 = self.buf[i0];
+        let y1 = self.buf[i1];
+        let y2 = self.buf[i2];
+        let y3 = self.buf[i3];
+        let c0 = y1;
+        let c1 = 0.5 * (y2 - y0);
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        ((c3 * t + c2) * t + c1) * t + c0
+    }
     #[inline]
     fn write(&mut self, x: f32) {
         self.buf[self.pos] = x;
@@ -319,8 +388,11 @@ struct EffectChannel {
     echo: DelayLine,
     chorus: DelayLine,
     reverb: [DelayLine; 3],
+    hall: [DelayLine; 4],
+    pitch: DelayLine,
     hold_n: u32,
     hold_v: f32,
+    night_env: f32,
 }
 
 /// Quiet end of the volume slider.
@@ -532,15 +604,30 @@ pub(crate) struct EqRuntime {
     fx_coeffs: [Biquad; 4],
     fx_channels: Vec<EffectChannel>,
     lofi_period: u32,
+    pitch_window: f32,
+    target_pitch: f32,
+    cur_pitch: f32,
+    pitch_mix: f32,
+    pitch_phase: f64,
+    target_balance: f32,
+    cur_balance: f32,
+    target_width: f32,
+    cur_width: f32,
+    karaoke_lp: Biquad,
+    karaoke_bass_state: State,
     limiter: SoftLimiter,
     capture: bool,
+}
+fn pitch_window_samples(fs: f32) -> usize {
+    ((fs * 0.046).round() as usize).clamp(512, 8192)
 }
 fn make_fx_channels(fs: f32, channels: usize) -> Vec<EffectChannel> {
     let echo_len = (fs * 0.30).ceil() as usize + 4;
     let chorus_len = (fs * 0.035).ceil() as usize + 4;
     let rev_len = |ms: f32| (fs * ms / 1000.).ceil() as usize + 4;
+    let pitch_len = pitch_window_samples(fs) + 32;
     (0..channels.max(1))
-        .map(|_| EffectChannel {
+        .map(|c| EffectChannel {
             states: [State::default(); 4],
             echo: DelayLine::new(echo_len),
             chorus: DelayLine::new(chorus_len),
@@ -549,8 +636,16 @@ fn make_fx_channels(fs: f32, channels: usize) -> Vec<EffectChannel> {
                 DelayLine::new(rev_len(37.1)),
                 DelayLine::new(rev_len(41.1)),
             ],
+            hall: [
+                DelayLine::new(rev_len(43.7 + c as f32 * 1.9)),
+                DelayLine::new(rev_len(53.1 + c as f32 * 2.3)),
+                DelayLine::new(rev_len(61.3 + c as f32 * 1.7)),
+                DelayLine::new(rev_len(71.9 + c as f32 * 2.9)),
+            ],
+            pitch: DelayLine::new(pitch_len),
             hold_n: 0,
             hold_v: 0.,
+            night_env: 0.,
         })
         .collect()
 }
@@ -581,6 +676,7 @@ impl EqRuntime {
         };
         let active_effect = wanted_effect;
         let effect_mix = if active_effect == EqEffect::None { 0. } else { 1. };
+        let pitch_mix = if cfg.pitch_semitones.abs() > 0.01 { 1. } else { 0. };
         let mut rt = Self {
             shared,
             version,
@@ -605,6 +701,17 @@ impl EqRuntime {
             fx_coeffs: [Biquad::default(); 4],
             fx_channels: make_fx_channels(fs, channels),
             lofi_period: ((fs / 11025.).round() as u32).max(1),
+            pitch_window: pitch_window_samples(fs) as f32,
+            target_pitch: cfg.pitch_semitones,
+            cur_pitch: cfg.pitch_semitones,
+            pitch_mix,
+            pitch_phase: 0.,
+            target_balance: cfg.balance,
+            cur_balance: cfg.balance,
+            target_width: cfg.stereo_width,
+            cur_width: cfg.stereo_width,
+            karaoke_lp: Biquad::lowpass(fs, 180., 0.707),
+            karaoke_bass_state: State::default(),
             limiter: SoftLimiter::new(fs),
             capture: false,
         };
@@ -631,6 +738,9 @@ impl EqRuntime {
                 } else {
                     EqEffect::None
                 };
+                self.target_pitch = cfg.pitch_semitones;
+                self.target_balance = cfg.balance;
+                self.target_width = cfg.stereo_width;
                 self.version = ver;
             }
         }
@@ -664,11 +774,27 @@ impl EqRuntime {
             EqEffect::LoFi => {
                 self.fx_coeffs[0] = Biquad::lowpass(self.fs, 3400., 0.70);
             }
-            EqEffect::None | EqEffect::Echo | EqEffect::Chorus | EqEffect::Reverb => {}
+            EqEffect::NightMode => {
+                self.fx_coeffs[0] = Biquad::peaking(self.fs, 2800., 2.2);
+                self.fx_coeffs[1] = Biquad::lowpass(self.fs, 11000f32.min(hi), 0.707);
+            }
+            EqEffect::VinylWarmth => {
+                self.fx_coeffs[0] = Biquad::peaking(self.fs, 140., 2.8);
+                self.fx_coeffs[1] = Biquad::lowpass(self.fs, 9200f32.min(hi), 0.707);
+            }
+            EqEffect::ConcertHall | EqEffect::EightD => {
+                self.fx_coeffs[0] = Biquad::lowpass(self.fs, 4800f32.min(hi), 0.707);
+            }
+            EqEffect::None
+            | EqEffect::Echo
+            | EqEffect::Chorus
+            | EqEffect::Reverb
+            | EqEffect::Karaoke => {}
         }
     }
     fn reset_fx_states(&mut self) {
         self.fx_phase = 0.;
+        self.karaoke_bass_state = State::default();
         for ch in &mut self.fx_channels {
             ch.states = [State::default(); 4];
             ch.echo.clear();
@@ -676,8 +802,12 @@ impl EqRuntime {
             for line in &mut ch.reverb {
                 line.clear();
             }
+            for line in &mut ch.hall {
+                line.clear();
+            }
             ch.hold_n = 0;
             ch.hold_v = 0.;
+            ch.night_env = 0.;
         }
     }
     fn update(&mut self) {
@@ -711,6 +841,39 @@ impl EqRuntime {
             } else {
                 self.preamp + d * self.ramp
             };
+            // Smooth pitch shift ratio & wet/dry bypass mix.
+            let dp = self.target_pitch - self.cur_pitch;
+            self.cur_pitch = if dp.abs() < 0.0005 {
+                self.target_pitch
+            } else {
+                self.cur_pitch + dp * self.ramp
+            };
+            let pitch_target_mix = if self.cur_pitch.abs() > 0.01 { 1. } else { 0. };
+            let dpm = pitch_target_mix - self.pitch_mix;
+            self.pitch_mix = if dpm.abs() < 0.0005 {
+                pitch_target_mix
+            } else {
+                self.pitch_mix + dpm * self.effect_ramp
+            };
+            if self.pitch_mix > 0.0005 {
+                let ratio = 2f64.powf(self.cur_pitch as f64 / 12.);
+                let delta = (1. - ratio) / self.pitch_window as f64;
+                self.pitch_phase = (self.pitch_phase + delta).rem_euclid(1.);
+            }
+            // Smooth stereo balance and width.
+            let db = self.target_balance - self.cur_balance;
+            self.cur_balance = if db.abs() < 0.0005 {
+                self.target_balance
+            } else {
+                self.cur_balance + db * self.ramp
+            };
+            let dw = self.target_width - self.cur_width;
+            self.cur_width = if dw.abs() < 0.0005 {
+                self.target_width
+            } else {
+                self.cur_width + dw * self.ramp
+            };
+
             if self.active_effect != self.wanted_effect {
                 self.effect_mix += (0. - self.effect_mix) * self.effect_ramp;
                 if self.effect_mix < 0.001 {
@@ -735,6 +898,7 @@ impl EqRuntime {
             let rate = match self.active_effect {
                 EqEffect::UnderwaterWave => WATER_LFO_HZ as f64,
                 EqEffect::Chorus => CHORUS_LFO_HZ,
+                EqEffect::EightD => EIGHT_D_LFO_HZ,
                 _ => 0.,
             };
             if rate > 0. {
@@ -755,6 +919,24 @@ impl EqRuntime {
         }
         // A broken file can hold anything, and an effect would repeat it for good.
         let mut y = finite(x).clamp(-16., 16.) as f64;
+        // Real-time dual-tap Hann-windowed pitch shifter (runs before EQ so EQ tracks perceived pitch).
+        if self.pitch_mix > 0.0005 {
+            let dry = y as f32;
+            let ch = &mut self.fx_channels[channel];
+            ch.pitch.write(dry);
+            let p0 = self.pitch_phase;
+            let p1 = (p0 + 0.5).rem_euclid(1.);
+            let d0 = 2. + p0 as f32 * self.pitch_window;
+            let d1 = 2. + p1 as f32 * self.pitch_window;
+            let w0 = 0.5 * (1. - (std::f64::consts::TAU * p0).cos()) as f32;
+            let w1 = 1. - w0;
+            let shifted = ch.pitch.read_cubic(d0) * w0 + ch.pitch.read_cubic(d1) * w1;
+            y = (dry + (shifted - dry) * self.pitch_mix) as f64;
+        } else if self.target_pitch.abs() > 0.01 {
+            // Prime delay line while ramping up from zero.
+            self.fx_channels[channel].pitch.write(y as f32);
+        }
+
         let states = &mut self.states[channel];
         for &i in &self.active[..self.count] {
             y = states[i].run(self.coeffs[i], y);
@@ -769,7 +951,7 @@ impl EqRuntime {
             let wet = {
                 let ch = &mut self.fx_channels[channel];
                 match effect {
-                    EqEffect::None => dry,
+                    EqEffect::None | EqEffect::Karaoke => dry,
                     EqEffect::Underwater | EqEffect::UnderwaterWave => {
                         let a = ch.states[0].run(coeffs[0], dry as f64);
                         ch.states[1].run(coeffs[1], a) as f32
@@ -811,17 +993,109 @@ impl EqRuntime {
                         }
                         dry * 0.80 + (rev / 3.) * 1.15
                     }
+                    EqEffect::NightMode => {
+                        // Gentle dynamic range compression + vocal clarity for late-night listening.
+                        let shaped = ch.states[0].run(coeffs[0], dry as f64);
+                        let smooth = ch.states[1].run(coeffs[1], shaped) as f32;
+                        let level = smooth.abs();
+                        let coef = if level > ch.night_env { 0.012 } else { 0.0004 };
+                        ch.night_env += (level - ch.night_env) * coef;
+                        let thresh = 0.14;
+                        let gain = if ch.night_env > thresh {
+                            (thresh + (ch.night_env - thresh) * 0.28) / ch.night_env
+                        } else {
+                            1.0
+                        };
+                        (smooth * gain * 1.38).clamp(-1.2, 1.2)
+                    }
+                    EqEffect::VinylWarmth => {
+                        let warm = ch.states[0].run(coeffs[0], dry as f64);
+                        let soft = ch.states[1].run(coeffs[1], warm) as f32;
+                        ((soft * 1.35).tanh() + 0.06 * soft * soft.abs()) * 0.86
+                    }
+                    EqEffect::ConcertHall => {
+                        let ch_off = channel as f32;
+                        let delays = [
+                            fs * (0.0437 + ch_off * 0.0019),
+                            fs * (0.0531 + ch_off * 0.0023),
+                            fs * (0.0613 + ch_off * 0.0017),
+                            fs * (0.0719 + ch_off * 0.0029),
+                        ];
+                        let feedback = [0.78, 0.76, 0.74, 0.72];
+                        let mut rev = 0.;
+                        for i in 0..4 {
+                            let d = ch.hall[i].read(delays[i]);
+                            let damped = ch.states[i].run(coeffs[0], d as f64) as f32;
+                            ch.hall[i].write(dry + damped * feedback[i]);
+                            rev += damped;
+                        }
+                        dry * 0.72 + (rev * 0.25) * 1.32
+                    }
+                    EqEffect::EightD => {
+                        // Subtle spatial hall layer; circular panning runs across stereo channels in process_frame.
+                        let d0 = ch.reverb[0].read(fs * 0.027);
+                        let d1 = ch.reverb[1].read(fs * 0.036);
+                        let damp = ch.states[0].run(coeffs[0], (d0 + d1) as f64 * 0.5) as f32;
+                        ch.reverb[0].write(dry + damp * 0.52);
+                        ch.reverb[1].write(dry + damp * 0.48);
+                        dry * 0.84 + damp * 0.42
+                    }
                 }
             };
             y = dry as f64 + (wet as f64 - dry as f64) * self.effect_mix as f64;
         }
         y as f32 * self.preamp
     }
-    /// Applies EQ, effects, spectrum capture, and volume to one frame (zero latency).
+    /// Applies EQ, effects, spatial processing, spectrum capture, and volume to one frame (zero latency).
     #[inline]
     pub(crate) fn process_frame(&mut self, frame: &mut [f32], volume: f32) {
         for (c, x) in frame.iter_mut().enumerate() {
             *x = self.process(c, *x);
+        }
+        // Stereo-coupled effects (8D circular azimuth pan & Karaoke M/S vocal cut).
+        if frame.len() >= 2 && self.effect_mix > 0.001 {
+            match self.active_effect {
+                EqEffect::EightD => {
+                    let pan = self.fx_phase.sin() as f32; // -1..+1 orbit
+                    let angle = (pan * 0.5 + 0.5) * std::f32::consts::FRAC_PI_2;
+                    let l_gain = angle.cos() * std::f32::consts::SQRT_2;
+                    let r_gain = angle.sin() * std::f32::consts::SQRT_2;
+                    let l_wet = frame[0] * l_gain;
+                    let r_wet = frame[1] * r_gain;
+                    frame[0] += (l_wet - frame[0]) * self.effect_mix;
+                    frame[1] += (r_wet - frame[1]) * self.effect_mix;
+                }
+                EqEffect::Karaoke => {
+                    let l = frame[0];
+                    let r = frame[1];
+                    let mid = (l + r) * 0.5;
+                    let side = (l - r) * 0.5;
+                    let bass = self.karaoke_bass_state.run(self.karaoke_lp, mid as f64) as f32;
+                    let l_wet = bass + side * 1.15;
+                    let r_wet = bass - side * 1.15;
+                    frame[0] = l + (l_wet - l) * self.effect_mix;
+                    frame[1] = r + (r_wet - r) * self.effect_mix;
+                }
+                _ => {}
+            }
+        }
+        // Stereo width (Mid/Side matrix: 0 = Mono, 1 = Natural, 2 = Extra Wide).
+        if frame.len() >= 2 && (self.cur_width - 1.).abs() > 0.0005 {
+            let l = frame[0];
+            let r = frame[1];
+            let mid = (l + r) * 0.5;
+            let side = (l - r) * 0.5 * self.cur_width;
+            frame[0] = mid + side;
+            frame[1] = mid - side;
+        }
+        // Stereo balance (constant-power panning: -1 = full Left, 0 = Center, +1 = full Right).
+        if frame.len() >= 2 && self.cur_balance.abs() > 0.0005 {
+            let b = self.cur_balance.clamp(-1., 1.);
+            if b < 0. {
+                frame[1] *= (1. + b).max(0.).sqrt();
+            } else {
+                frame[0] *= (1. - b).max(0.).sqrt();
+            }
         }
         if self.capture {
             self.shared.tap.push(frame);
@@ -937,6 +1211,7 @@ mod tests {
                     gains: [gain; 12],
                     preamp: Some(6.),
                     effect: EqEffect::None,
+                    ..Default::default()
                 });
             }
             if n == 30000 {
@@ -1140,5 +1415,91 @@ mod tests {
         assert!(cut < flat_mid * 0.55, "cut={cut} flat={flat_mid}");
         let mut rt3 = EqRuntime::new(Arc::new(EqShared::new()), 48000., 2);
         assert!((flat_hi - sine_rms(48000., 6000., &mut rt3, 48000)).abs() < 0.02);
+    }
+
+    #[test]
+    fn pitch_shifter_shifts_frequency_and_keeps_stereo_locked() {
+        let eq = Arc::new(EqShared::new());
+        let mut cfg = EqConfig::default();
+        cfg.pitch_semitones = 12.; // +1 octave: 440 Hz -> ~880 Hz
+        eq.configure(cfg);
+        let fs = 48000f32;
+        let mut rt = EqRuntime::new(eq.clone(), fs, 2);
+        let mut crossings = 0usize;
+        let mut prev = 0f32;
+        for n in 0..48000 {
+            let s = (std::f32::consts::TAU * 440. * n as f32 / fs).sin() * 0.4;
+            let mut frame = [s, s];
+            rt.frame(&mut frame, 1.);
+            assert!(frame[0].is_finite() && frame[1].is_finite());
+            // Stereo channels stay identically phase-locked.
+            assert!((frame[0] - frame[1]).abs() < 1e-5, "stereo drift at {n}: {frame:?}");
+            if n > 24000 && prev <= 0. && frame[0] > 0. {
+                crossings += 1;
+            }
+            prev = frame[0];
+        }
+        // In 0.5 seconds, an 880 Hz wave crosses zero upward ~440 times (440 Hz would be ~220).
+        let measured_hz = crossings as f32 / 0.5;
+        assert!(
+            (measured_hz - 880.).abs() < 45.,
+            "expected ~880 Hz at +12 st, got {measured_hz} Hz"
+        );
+    }
+
+    #[test]
+    fn stereo_width_and_balance_shape_channels_smoothly() {
+        // Mono downmix (width = 0.0) collapses L/R to identical mid signal.
+        let eq = Arc::new(EqShared::new());
+        let mut cfg = EqConfig::default();
+        cfg.stereo_width = 0.;
+        eq.configure(cfg);
+        let mut rt = EqRuntime::new(eq, 48000., 2);
+        let mut frame = [0.6, -0.2];
+        rt.frame(&mut frame, 1.);
+        assert!((frame[0] - 0.2).abs() < 1e-5 && (frame[1] - 0.2).abs() < 1e-5, "{frame:?}");
+
+        // Full left balance (-1.0) mutes right channel while keeping left intact.
+        let eq = Arc::new(EqShared::new());
+        let mut cfg = EqConfig::default();
+        cfg.balance = -1.;
+        eq.configure(cfg);
+        let mut rt = EqRuntime::new(eq, 48000., 2);
+        let mut frame = [0.5, 0.5];
+        rt.frame(&mut frame, 1.);
+        assert!((frame[0] - 0.5).abs() < 1e-5 && frame[1].abs() < 1e-5, "{frame:?}");
+    }
+
+    #[test]
+    fn karaoke_removes_center_vocals_while_preserving_bass() {
+        let eq = Arc::new(EqShared::new());
+        let mut cfg = EqConfig::basic(true, [0.; 6]);
+        cfg.preamp = Some(0.);
+        cfg.effect = EqEffect::Karaoke;
+        eq.configure(cfg);
+        let fs = 48000f32;
+        let mut rt = EqRuntime::new(eq, fs, 2);
+        let mut mid_vocal_rms = 0f64;
+        let mut bass_rms = 0f64;
+        for n in 0..48000 {
+            let v = (std::f32::consts::TAU * 1200. * n as f32 / fs).sin() * 0.3;
+            let mut frame = [v, v];
+            rt.frame(&mut frame, 1.);
+            if n > 24000 {
+                mid_vocal_rms += (frame[0] as f64).powi(2);
+            }
+        }
+        for n in 0..48000 {
+            let b = (std::f32::consts::TAU * 80. * n as f32 / fs).sin() * 0.3;
+            let mut frame = [b, b];
+            rt.frame(&mut frame, 1.);
+            if n > 24000 {
+                bass_rms += (frame[0] as f64).powi(2);
+            }
+        }
+        let v_rms = (mid_vocal_rms / 24000.).sqrt();
+        let b_rms = (bass_rms / 24000.).sqrt();
+        assert!(v_rms < 0.02, "center vocal should be attenuated: {v_rms}");
+        assert!(b_rms > 0.15, "center bass should be preserved: {b_rms}");
     }
 }

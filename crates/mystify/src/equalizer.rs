@@ -133,6 +133,57 @@ mod tests {
         e.preset(EQ_CUSTOM);
         assert_eq!(e.profile(), headphones);
     }
+
+    #[test]
+    fn pitch_spatial_visualizer_and_bookmarks_persist() {
+        let mut e = Extras::default();
+        e.eq_pitch_semitones = 3.;
+        e.eq_balance = -0.5;
+        e.eq_stereo_width = Some(1.6);
+        let cfg = e.eq_config();
+        assert_eq!(cfg.pitch_semitones, 3.);
+        assert_eq!(cfg.balance, -0.5);
+        assert_eq!(cfg.stereo_width, 1.6);
+        assert_eq!(pitch_key_label(0.), "0 st · C (8B / 5A)");
+        assert_eq!(pitch_key_label(2.), "+2 st · D (10B / 7A)");
+        assert_eq!(pitch_key_label(-1.), "−1 st · B (1B / 10A)");
+
+        // Per-output profiles preserve pitch, balance, and width independently.
+        let desk = e.profile();
+        e.switch_eq_output(Some("Earbuds".into()));
+        e.eq_pitch_semitones = -2.;
+        e.eq_balance = 0.25;
+        e.eq_stereo_width = Some(0.);
+        e.switch_eq_output(None);
+        assert_eq!(e.profile(), desk);
+        e.switch_eq_output(Some("Earbuds".into()));
+        assert_eq!(e.eq_config().pitch_semitones, -2.);
+        assert_eq!(e.eq_config().stereo_width, 0.);
+
+        // Visualizer style cycles cleanly through all 5 styles and wraps.
+        let mut style = VisualizerStyle::Bars;
+        for expected in [
+            VisualizerStyle::Mirrored,
+            VisualizerStyle::Ribbon,
+            VisualizerStyle::Halo,
+            VisualizerStyle::VuMeters,
+            VisualizerStyle::Bars,
+        ] {
+            style = style.next();
+            assert_eq!(style, expected);
+        }
+
+        // Track bookmarks add, sort, cycle, and toggle off within 2 seconds.
+        let uri = "spotify:track:test";
+        assert!(e.toggle_bookmark(uri, 45_000));
+        assert!(e.toggle_bookmark(uri, 15_000));
+        assert_eq!(e.bookmarks(uri), &[15_000, 45_000]);
+        assert_eq!(e.next_bookmark(uri, 0), Some(15_000));
+        assert_eq!(e.next_bookmark(uri, 15_000), Some(45_000));
+        assert_eq!(e.next_bookmark(uri, 45_000), Some(15_000));
+        assert!(!e.toggle_bookmark(uri, 15_500));
+        assert_eq!(e.bookmarks(uri), &[45_000]);
+    }
 }
 const ALL: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 const LABELS: [&str; 12] = [
@@ -186,7 +237,51 @@ pub struct Profile {
         deserialize_with = "deserialize_effect_index"
     )]
     effect: u8,
+    #[serde(default)]
+    pitch_semitones: f32,
+    #[serde(default)]
+    balance: f32,
+    #[serde(default)]
+    stereo_width: Option<f32>,
 }
+
+/// Chromatic note names with Major (B) and relative-minor-parallel (A) Camelot keys.
+pub const CHROMATIC_KEYS: [(&str, &str, &str); 12] = [
+    ("C", "8B", "5A"),
+    ("C♯", "3B", "12A"),
+    ("D", "10B", "7A"),
+    ("E♭", "5B", "2A"),
+    ("E", "12B", "9A"),
+    ("F", "7B", "4A"),
+    ("F♯", "2B", "11A"),
+    ("G", "9B", "6A"),
+    ("A♭", "4B", "1A"),
+    ("A", "11B", "8A"),
+    ("B♭", "6B", "3A"),
+    ("B", "1B", "10A"),
+];
+
+const BLACK_KEY: [bool; 12] = [
+    false, true, false, true, false, false, true, false, true, false, true, false,
+];
+
+pub fn pitch_key_label(semitones: f32) -> String {
+    let rounded = semitones.round() as i32;
+    let idx = rounded.rem_euclid(12) as usize;
+    let (note, maj, min) = CHROMATIC_KEYS[idx];
+    if rounded == 0 && semitones.abs() < 0.05 {
+        format!("0 st · {note} ({maj} / {min})")
+    } else {
+        let sign = if semitones > 0. { "+" } else { "−" };
+        let mag = semitones.abs();
+        if (mag - mag.round()).abs() < 0.05 {
+            format!("{sign}{} st · {note} ({maj} / {min})", mag.round() as i32)
+        } else {
+            format!("{sign}{mag:.1} st · {note} ({maj} / {min})")
+        }
+    }
+}
+
 impl Extras {
     fn profile(&self) -> Profile {
         Profile {
@@ -200,6 +295,9 @@ impl Extras {
             preset: self.eq_preset,
             name: self.eq_name.clone(),
             effect: self.eq_effect,
+            pitch_semitones: self.eq_pitch_semitones,
+            balance: self.eq_balance,
+            stereo_width: self.eq_stereo_width,
         }
     }
     fn set_curve(&mut self, c: Curve) {
@@ -213,8 +311,26 @@ impl Extras {
     fn restore_profile(&mut self, p: Profile) {
         self.set_curve(p.curve);
         self.eq_enabled = p.enabled;
-        self.eq_preset = p.preset.min(EQ_CUSTOM);
+        self.eq_preset = match EQ_PRESETS.get(p.preset) {
+            Some(&(_, basic)) if basic == self.eq_gains => p.preset,
+            _ => EQ_CUSTOM,
+        };
         self.eq_effect = EqEffect::from_index(p.effect as usize).index() as u8;
+        self.eq_pitch_semitones = if p.pitch_semitones.is_finite() {
+            p.pitch_semitones.clamp(-12., 12.)
+        } else {
+            0.
+        };
+        self.eq_balance = if p.balance.is_finite() {
+            p.balance.clamp(-1., 1.)
+        } else {
+            0.
+        };
+        self.eq_stereo_width = p
+            .stereo_width
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0., 2.))
+            .filter(|v| (v - 1.).abs() > 0.001);
         self.eq_name = p.name.filter(|n| {
             self.eq_saved
                 .iter()
@@ -224,6 +340,9 @@ impl Extras {
     pub fn eq_config(&self) -> EqConfig {
         let mut cfg = self.profile().curve.config(self.eq_enabled);
         cfg.effect = EqEffect::from_index(self.eq_effect as usize);
+        cfg.pitch_semitones = self.eq_pitch_semitones;
+        cfg.balance = self.eq_balance;
+        cfg.stereo_width = self.eq_stereo_width.unwrap_or(1.);
         cfg
     }
     pub fn validate_eq(&mut self) {
@@ -291,6 +410,11 @@ fn effect_hint(e: EqEffect) -> &'static str {
         EqEffect::Echo => tr("Slapback echo with soft feedback"),
         EqEffect::Chorus => tr("Shimmering modulated stereo delay"),
         EqEffect::Reverb => tr("Cavernous reverb tail"),
+        EqEffect::NightMode => tr("Evens out loud peaks and boosts quiet detail for late-night listening"),
+        EqEffect::VinylWarmth => tr("Warm analog low-end, subtle tube saturation, and soft high roll-off"),
+        EqEffect::ConcertHall => tr("Expansive stereo concert hall acoustics with natural decay"),
+        EqEffect::EightD => tr("Smooth 360-degree circular stereo rotation with ambient depth"),
+        EqEffect::Karaoke => tr("Reduces center lead vocals while preserving deep bass"),
     }
 }
 fn signed(v: f32) -> String {
@@ -315,7 +439,8 @@ impl Desk {
         let top = low + if name_row { 48. } else { 0. };
         let view = top + if tiny && remote { 24. } else { 0. };
         let trim = if narrow && manual { 38. } else { 0. };
-        let card = ui.allocate(vec2(width, 446. + view + trim));
+        let spatial_extra = if narrow { 40. } else { 0. };
+        let card = ui.allocate(vec2(width, 610. + view + trim + spatial_extra));
         if !card.intersects(&ui.clip) {
             return;
         }
@@ -526,6 +651,135 @@ impl Desk {
         let fx = EqEffect::ALL.get(effect).copied().unwrap_or(EqEffect::None);
         let fx_color = if fx != EqEffect::None && self.extra.eq_enabled { accent_color() } else { MUTED };
         text(ui, sub(b, 244., 0., if tiny { 0. } else { (w - 244.).max(0.) }, 36.), effect_hint(fx), 12.5, Weight::Regular, fx_color);
+
+        // Real-time Pitch & Musical Key Shifter (Camelot Wheel + 12-key Piano selector).
+        let py = 438. + view + trim;
+        ui.painter().fill(line(py - 4., 1.), 0., tone(0.08));
+        let phead = line(py + 4., 32.);
+        let pitch_active = self.extra.eq_pitch_semitones.abs() > 0.01;
+        let pitch_title = tr("Pitch & Key");
+        let pt_w = ui.ctx.measure(pitch_title, 14., Weight::Semibold).x + 12.;
+        text(ui, sub(phead, 0., 0., pt_w, 32.), pitch_title, 14., Weight::Semibold, WHITE);
+        let key_badge = pitch_key_label(self.extra.eq_pitch_semitones);
+        let scope_label = if self.extra.eq_pitch_per_track { tr("This song") } else { tr("All tracks") };
+        let scope_w = (ui.ctx.measure(scope_label, 12., Weight::Semibold).x + 24.).max(78.);
+        let step_right = w - scope_w - 6.;
+        if chip(ui, "eq-pitch-scope", sub(phead, w - scope_w, 2., scope_w, 28.), scope_label, 12., self.extra.eq_pitch_per_track) {
+            self.extra.eq_pitch_per_track ^= true;
+            persist = true;
+        }
+        if icon(ui, "eq-pitch-up", sub(phead, step_right - 30., 1., 30., 30.), Icon::Plus, tr("Raise pitch 1 semitone"), false) {
+            self.extra.eq_pitch_semitones = (self.extra.eq_pitch_semitones.round() + 1.).clamp(-12., 12.);
+        }
+        if icon(ui, "eq-pitch-reset", sub(phead, step_right - 64., 1., 30., 30.), Icon::Repeat, tr("Reset pitch"), pitch_active) {
+            self.extra.eq_pitch_semitones = 0.;
+        }
+        if icon(ui, "eq-pitch-down", sub(phead, step_right - 98., 1., 30., 30.), Icon::Minus, tr("Lower pitch 1 semitone"), false) {
+            self.extra.eq_pitch_semitones = (self.extra.eq_pitch_semitones.round() - 1.).clamp(-12., 12.);
+        }
+        let badge_w = (step_right - 104. - pt_w).max(0.);
+        if badge_w > 48. {
+            text(ui, sub(phead, pt_w, 0., badge_w, 32.), &key_badge, 12.5, Weight::Medium, if pitch_active { accent_color() } else { MUTED });
+        }
+
+        // Interactive 12-key chromatic piano strip (-5..=+6 semitones mapped cleanly around C = 0).
+        let piano = line(py + 42., 46.);
+        let key_gap = 4.;
+        let key_w = ((piano.width() - key_gap * 11.) / 12.).max(16.);
+        let cur_semi = self.extra.eq_pitch_semitones.round() as i32;
+        let active_key = cur_semi.rem_euclid(12) as usize;
+        for i in 0..12usize {
+            let (note, maj, min) = CHROMATIC_KEYS[i];
+            let kr = sub(piano, i as f32 * (key_w + key_gap), 0., key_w, 46.);
+            let selected = active_key == i;
+            let black = BLACK_KEY[i];
+            let tip = format!("{note} · {maj} / {min}");
+            let (r, h) = hit(ui, ("eq-piano-key", i), kr, &tip);
+            let fill = if selected && pitch_active {
+                accent_color().fade(0.32 + 0.12 * h)
+            } else if selected {
+                tone(0.14 + 0.08 * h)
+            } else if black {
+                Color::black(0.32).lerp(tone(0.14), h)
+            } else {
+                tone(0.065 + 0.06 * h)
+            };
+            let stroke = if selected {
+                accent_color().fade(if pitch_active { 0.85 } else { 0.45 })
+            } else {
+                tone(0.12)
+            };
+            ui.painter().fill(kr, 9., fill);
+            ui.painter().stroke(kr, 9., 1., stroke);
+            let fg = if selected && pitch_active { WHITE } else if black { MUTED.lerp(WHITE, h) } else { text_color() };
+            center(ui, sub(kr, 0., 4., key_w, 20.), note, 12.5, Weight::Bold, fg);
+            if key_w >= 26. {
+                center(ui, sub(kr, 0., 24., key_w, 16.), maj, 10., Weight::Medium, if selected && pitch_active { WHITE.fade(0.85) } else { faint_color() });
+            }
+            if r.hovered {
+                tooltip(ui.ctx, r.id, kr, &tip);
+            }
+            if r.clicked() {
+                // Shortest shift in -5..=+6 semitones toward the clicked musical key.
+                let target = if i <= 6 { i as f32 } else { i as f32 - 12. };
+                self.extra.eq_pitch_semitones = target;
+            }
+        }
+
+        // Spatial Audio: Stereo Balance (L/R) & Stereo Width (Mono .. Extra Wide).
+        let sy = py + 98.;
+        ui.painter().fill(line(sy - 4., 1.), 0., tone(0.08));
+        let half = if narrow { w } else { (w - 16.) * 0.5 };
+        let bal_row = line(sy + 4., 34.);
+        let mut bal = self.extra.eq_balance;
+        let bal_text = if bal.abs() < 0.02 {
+            tr("Center").to_owned()
+        } else if bal < 0. {
+            format!("L {:.0}%", -bal * 100.)
+        } else {
+            format!("R {:.0}%", bal * 100.)
+        };
+        let bal_lbl = format!("{} · {bal_text}", tr("Balance"));
+        let bal_lbl_w = (half * 0.44).clamp(108., 156.);
+        let (br_lbl, _) = hit(ui, "eq-balance-reset", sub(bal_row, 0., 0., bal_lbl_w, 34.), tr("Center balance"));
+        text(ui, sub(bal_row, 0., 0., bal_lbl_w, 34.), &bal_lbl, 13., Weight::Semibold, if bal.abs() > 0.02 { accent_color() } else { WHITE });
+        if br_lbl.clicked() {
+            self.extra.eq_balance = 0.;
+        }
+        let bal_slider_w = (half - bal_lbl_w - 6.).max(60.);
+        let br = ui.in_rect("eq-balance", sub(bal_row, bal_lbl_w + 6., 1., bal_slider_w, 32.), |ui| {
+            ui.add(Slider::new(&mut bal, -1.0..=1.0).width(bal_slider_w).scale(0.56).step(0.05).tint(WHITE).track_color(Color::white(0.18)))
+        });
+        ui.ctx.access_label(br.id, tr("Balance"));
+        held |= br.held;
+        if br.changed() {
+            self.extra.eq_balance = if bal.abs() < 0.03 { 0. } else { bal };
+        }
+
+        let wid_row = if narrow { line(sy + 42., 34.) } else { sub(bal_row, half + 16., 0., half, 34.) };
+        let mut wid = self.extra.eq_stereo_width.unwrap_or(1.);
+        let is_mono = wid < 0.02;
+        let wid_pct = if is_mono { tr("Mono").to_owned() } else { format!("{:.0}%", wid * 100.) };
+        let wid_lbl = format!("{} · {wid_pct}", tr("Width"));
+        let mono_w = (ui.ctx.measure(tr("Mono"), 12., Weight::Semibold).x + 22.).max(54.);
+        let wid_lbl_w = (wid_row.width() * 0.36).clamp(92., 132.);
+        let (wr_lbl, _) = hit(ui, "eq-width-reset", sub(wid_row, 0., 0., wid_lbl_w, 34.), tr("Reset stereo width"));
+        text(ui, sub(wid_row, 0., 0., wid_lbl_w, 34.), &wid_lbl, 13., Weight::Semibold, if (wid - 1.).abs() > 0.02 { accent_color() } else { WHITE });
+        if wr_lbl.clicked() {
+            self.extra.eq_stereo_width = None;
+        }
+        let wid_slider_w = (wid_row.width() - wid_lbl_w - mono_w - 14.).max(50.);
+        let wr = ui.in_rect("eq-width", sub(wid_row, wid_lbl_w + 6., 1., wid_slider_w, 32.), |ui| {
+            ui.add(Slider::new(&mut wid, 0.0..=2.0).width(wid_slider_w).scale(0.56).step(0.05).tint(WHITE).track_color(Color::white(0.18)))
+        });
+        ui.ctx.access_label(wr.id, tr("Stereo width"));
+        held |= wr.held;
+        if wr.changed() {
+            self.extra.eq_stereo_width = if (wid - 1.).abs() < 0.03 { None } else { Some(wid) };
+        }
+        if chip(ui, "eq-mono", sub(wid_row, wid_row.width() - mono_w, 3., mono_w, 28.), tr("Mono"), 12., is_mono) {
+            self.extra.eq_stereo_width = if is_mono { None } else { Some(0.) };
+        }
 
         if before != self.extra.profile() {
             if !self.v.eq.dragging {
@@ -883,10 +1137,32 @@ impl Desk {
             self.extra.edited();
         }
 
-        // Row 4: Full-screen ambient visualizer toggle, Response plot toggle, and Spectrum toggle.
-        let foot = sub(inner, 0., 272., w, 30.);
+        // Row 4: Compact Pitch Shifter stepper & Mono quick toggle.
+        let pitch_row = sub(inner, 0., 270., w, 30.);
+        let pitch_active = self.extra.eq_pitch_semitones.abs() > 0.01;
+        let pitch_label = format!("{} · {}", tr("Pitch"), pitch_key_label(self.extra.eq_pitch_semitones));
+        let is_mono = self.extra.eq_stereo_width.is_some_and(|w| w < 0.02);
+        let mono_w = (ui.ctx.measure(tr("Mono"), 12., Weight::Semibold).x + 22.).max(52.);
+        if chip(ui, "stage-eq-mono", sub(pitch_row, w - mono_w, 1., mono_w, 28.), tr("Mono"), 12., is_mono) {
+            self.extra.eq_stereo_width = if is_mono { None } else { Some(0.) };
+        }
+        let step_r = w - mono_w - 6.;
+        if icon(ui, "stage-pitch-up", sub(pitch_row, step_r - 28., 1., 28., 28.), Icon::Plus, tr("Raise pitch 1 semitone"), false) {
+            self.extra.eq_pitch_semitones = (self.extra.eq_pitch_semitones.round() + 1.).clamp(-12., 12.);
+        }
+        if icon(ui, "stage-pitch-reset", sub(pitch_row, step_r - 58., 1., 28., 28.), Icon::Repeat, tr("Reset pitch"), pitch_active) {
+            self.extra.eq_pitch_semitones = 0.;
+        }
+        if icon(ui, "stage-pitch-down", sub(pitch_row, step_r - 88., 1., 28., 28.), Icon::Minus, tr("Lower pitch 1 semitone"), false) {
+            self.extra.eq_pitch_semitones = (self.extra.eq_pitch_semitones.round() - 1.).clamp(-12., 12.);
+        }
+        let pl_w = (step_r - 94.).max(40.);
+        text(ui, sub(pitch_row, 0., 0., pl_w, 30.), &pitch_label, 12.5, Weight::Semibold, if pitch_active { accent_color() } else { MUTED });
+
+        // Row 5: Full-screen visualizer toggle + style cycler, Response plot toggle, and Spectrum toggle.
+        let foot = sub(inner, 0., 306., w, 30.);
         let vis_label = tr("Visualizer");
-        let vis_w = (ui.ctx.measure(vis_label, 12.5, Weight::Semibold).x + 28.).max(80.);
+        let vis_w = (ui.ctx.measure(vis_label, 12.5, Weight::Semibold).x + 26.).max(76.);
         if chip(ui, "stage-eq-visualizer", sub(foot, 0., 0., vis_w, 28.), vis_label, 12.5, self.extra.stage_visualizer) {
             self.extra.stage_visualizer ^= true;
             if !self.extra.stage_visualizer {
@@ -894,13 +1170,24 @@ impl Desk {
             }
             persist = true;
         }
+        let mut left_used = vis_w;
+        if self.extra.stage_visualizer {
+            let style_label = tr(self.extra.stage_visualizer_style.label());
+            let style_w = (ui.ctx.measure(style_label, 12., Weight::Semibold).x + 22.).max(64.);
+            if chip(ui, "stage-eq-vis-style", sub(foot, vis_w + 5., 0., style_w, 28.), style_label, 12., false) {
+                self.extra.stage_visualizer_style = self.extra.stage_visualizer_style.next();
+                persist = true;
+                ui.ctx.request_repaint();
+            }
+            left_used += style_w + 5.;
+        }
         let spectrum = !self.extra.eq_no_spectrum;
         let spectrum_label = tr("Spectrum");
-        let spectrum_w = (ui.ctx.measure(spectrum_label, 12.5, Weight::Semibold).x + 28.).max(78.);
+        let spectrum_w = (ui.ctx.measure(spectrum_label, 12.5, Weight::Semibold).x + 24.).max(72.);
         let response_label = if self.v.eq.response { tr("Edit bands") } else { tr("Response") };
-        let response_w = (ui.ctx.measure(response_label, 12.5, Weight::Semibold).x + 28.).max(78.);
-        let spectrum_x = (w - spectrum_w).max(vis_w + 6.);
-        let response_x = (spectrum_x - 6. - response_w).max(vis_w + 6.);
+        let response_w = (ui.ctx.measure(response_label, 12.5, Weight::Semibold).x + 24.).max(72.);
+        let spectrum_x = (w - spectrum_w).max(left_used + 6.);
+        let response_x = (spectrum_x - 5. - response_w).max(left_used + 6.);
         if response_x + response_w <= spectrum_x - 4. {
             if chip(ui, "stage-eq-response", sub(foot, response_x, 0., response_w, 28.), response_label, 12.5, self.v.eq.response) {
                 self.v.eq.response ^= true;
@@ -930,7 +1217,7 @@ impl Desk {
         }
     }
 
-    /// Optional subtle ambient live frequency visualizer along the bottom edge of Full-Screen Mode.
+    /// Optional live frequency visualizer in Full-Screen Mode with 5 selectable visual styles.
     pub fn stage_visualizer(&mut self, ui: &mut Ui, a: Rect, tint: Color) {
         if !self.extra.stage_visualizer || self.remote_target().is_some() || a.width() < 120. || a.height() < 120. {
             self.v.stage.vis_levels.clear();
@@ -960,33 +1247,139 @@ impl Desk {
         if awake <= 0.005 {
             return;
         }
+        let smoothed: [f32; BARS] = std::array::from_fn(|i| {
+            let v = self.v.stage.vis_levels.get(i).copied().unwrap_or(0.);
+            let target = if live { v } else { 0. };
+            let level = if self.extra.reduce || self.extra.lighter_animations() {
+                target * awake
+            } else {
+                ui.ctx.animate(ui.make_id(("stage-vis", i)), target, Tuning::new(0.18, 0.95)) * awake
+            };
+            level.clamp(0., 1.)
+        });
         let max_h = (a.height() * 0.16).clamp(34., 96.);
         let span_w = (a.width() * 0.92).min(1180.);
         let left = a.center().x - span_w * 0.5;
         let floor = a.bottom();
         let pitch = span_w / BARS as f32;
         let bar_w = (pitch * 0.48).clamp(2.5, 9.);
-        for (i, &v) in self.v.stage.vis_levels.iter().enumerate() {
-            let u = (i as f32 + 0.5) / BARS as f32;
-            let taper = (u * std::f32::consts::PI).sin().max(0.).powf(0.45);
-            let target = if live { v } else { 0. };
-            let level = if self.extra.reduce || self.extra.lighter_animations() {
-                target * awake
-            } else {
-                ui.ctx.animate(ui.make_id(("stage-vis", i)), target, Tuning::new(0.18, 0.95)) * awake
+        match self.extra.stage_visualizer_style {
+            VisualizerStyle::Bars => {
+                for (i, level) in smoothed.into_iter().enumerate() {
+                    let u = (i as f32 + 0.5) / BARS as f32;
+                    let taper = (u * std::f32::consts::PI).sin().max(0.).powf(0.45);
+                    let height = (level * max_h * taper).max(2. * taper * awake);
+                    let x = left + (i as f32 + 0.5) * pitch;
+                    let top_col = tint.lerp(WHITE, 0.36).fade((0.08 + 0.28 * level) * taper);
+                    let bot_col = tint.fade(0.02 * taper);
+                    ui.painter().gradient(
+                        rect(x - bar_w * 0.5, floor - height, bar_w, height),
+                        Corner::Capsule,
+                        top_col,
+                        bot_col,
+                        vec2(0., 1.),
+                    );
+                }
             }
-            .clamp(0., 1.);
-            let height = (level * max_h * taper).max(2. * taper * awake);
-            let x = left + (i as f32 + 0.5) * pitch;
-            let top_col = tint.lerp(WHITE, 0.36).fade((0.08 + 0.28 * level) * taper);
-            let bot_col = tint.fade(0.02 * taper);
-            ui.painter().gradient(
-                rect(x - bar_w * 0.5, floor - height, bar_w, height),
-                Corner::Capsule,
-                top_col,
-                bot_col,
-                vec2(0., 1.),
-            );
+            VisualizerStyle::Mirrored => {
+                let mid_y = floor - max_h * 0.62;
+                let half_max = max_h * 0.52;
+                for (i, level) in smoothed.into_iter().enumerate() {
+                    let u = (i as f32 + 0.5) / BARS as f32;
+                    let taper = (u * std::f32::consts::PI).sin().max(0.).powf(0.45);
+                    let half = (level * half_max * taper).max(1.5 * taper * awake);
+                    let x = left + (i as f32 + 0.5) * pitch;
+                    let col_hi = tint.lerp(WHITE, 0.42).fade((0.10 + 0.30 * level) * taper);
+                    let col_lo = tint.fade(0.04 * taper);
+                    ui.painter().gradient(
+                        rect(x - bar_w * 0.5, mid_y - half, bar_w, half),
+                        Corner::Capsule,
+                        col_hi,
+                        col_lo,
+                        vec2(0., 1.),
+                    );
+                    ui.painter().gradient(
+                        rect(x - bar_w * 0.5, mid_y, bar_w, half * 0.85),
+                        Corner::Capsule,
+                        col_lo,
+                        col_hi.fade(0.55),
+                        vec2(0., 1.),
+                    );
+                }
+            }
+            VisualizerStyle::Ribbon => {
+                let mut p = ui.painter();
+                for (layer, (scale, alpha, thickness)) in
+                    [(1.0_f32, 0.42_f32, 2.6_f32), (0.68, 0.24, 1.8), (0.38, 0.14, 1.3)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    let col = tint.lerp(WHITE, 0.35 - layer as f32 * 0.10).fade(alpha * awake);
+                    let mut prev: Option<Vec2> = None;
+                    for (i, level) in smoothed.into_iter().enumerate() {
+                        let u = i as f32 / (BARS - 1) as f32;
+                        let taper = (u * std::f32::consts::PI).sin().max(0.).powf(0.5);
+                        let x = left + u * span_w;
+                        let y = floor - 8. - level * max_h * scale * taper;
+                        let pt = vec2(x, y);
+                        if let Some(last) = prev {
+                            p.line(last, pt, thickness, col);
+                        }
+                        prev = Some(pt);
+                    }
+                }
+            }
+            VisualizerStyle::Halo => {
+                let center = a.center();
+                let base_r = (a.width().min(a.height()) * 0.34).clamp(110., 340.);
+                let ray_max = (a.width().min(a.height()) * 0.08).clamp(24., 68.);
+                let mut p = ui.painter();
+                for (i, level) in smoothed.into_iter().enumerate() {
+                    let angle = (i as f32 / BARS as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                    let (s, c) = angle.sin_cos();
+                    let dir = vec2(c, s);
+                    let inner = center + dir * base_r;
+                    let len = (level * ray_max).max(3. * awake);
+                    let outer = center + dir * (base_r + len);
+                    let col = tint.lerp(WHITE, 0.35 * level).fade((0.08 + 0.30 * level) * awake);
+                    p.line(inner, outer, 3.0, col);
+                }
+            }
+            VisualizerStyle::VuMeters => {
+                let segs = 24usize;
+                let left_energy: f32 = smoothed[..BARS / 2].iter().copied().sum::<f32>() / (BARS / 2) as f32;
+                let right_energy: f32 = smoothed[BARS / 2..].iter().copied().sum::<f32>() / (BARS / 2) as f32;
+                let meter_w = (span_w * 0.44).min(420.);
+                let seg_gap = 4.;
+                let seg_w = ((meter_w - seg_gap * (segs - 1) as f32) / segs as f32).max(4.);
+                let y = floor - 22.;
+                let mut p = ui.painter();
+                for (side, energy) in [(-1.0_f32, left_energy), (1.0_f32, right_energy)] {
+                    let lit = (energy * 1.45 * segs as f32).round() as usize;
+                    for s in 0..segs {
+                        let frac = s as f32 / (segs - 1) as f32;
+                        let x = if side < 0. {
+                            a.center().x - 16. - (s as f32 + 1.) * seg_w - s as f32 * seg_gap
+                        } else {
+                            a.center().x + 16. + s as f32 * (seg_w + seg_gap)
+                        };
+                        let active = s < lit;
+                        let col = if active {
+                            let base = if frac > 0.80 {
+                                Color::hex(0xf97316)
+                            } else if frac > 0.55 {
+                                tint.lerp(WHITE, 0.35)
+                            } else {
+                                tint
+                            };
+                            base.fade(0.42 * awake)
+                        } else {
+                            tone(0.05 * awake)
+                        };
+                        p.fill(rect(x, y, seg_w, 12.), 4., col);
+                    }
+                }
+            }
         }
     }
 }

@@ -1,0 +1,28 @@
+/*
+ * @name Cyberpunk
+ * @author Mystify
+ * @layout glass
+ * @about Electric neon cyan over deep midnight ultraviolet glass.
+ */
+
+:root {
+  --bg-top: #1b0b33;
+  --bg-bottom: #090617;
+  --bg-glow: #2ef2e84f;
+  --panel: #0f0b24;
+  --raised: #1b143b;
+  --hover: #291f54;
+  --popup: #1b143b;
+  --text: #f4f8ff;
+  --muted: #b4bce0;
+  --accent: #2ef2e8;
+
+  --panel-radius: 26px;
+  --card-radius: 16px;
+  --button-radius: 18px;
+  --cover-radius: 14px;
+  --gap: 14px;
+  --row-height: 52px;
+  --cover-size: 176px;
+  --blur: 36px;
+}

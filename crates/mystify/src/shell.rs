@@ -327,6 +327,44 @@ impl Desk {
         if plain(ctx, Key::Char('m')) {
             self.mute()
         }
+        if shift(ctx, Key::Char('b')) || shift(ctx, Key::Char('B')) {
+            self.jump_next_bookmark(ctx);
+        } else if plain(ctx, Key::Char('b')) {
+            self.toggle_track_bookmark(ctx);
+        }
+        if plain(ctx, Key::Char('e')) {
+            if self.v.expanded {
+                self.v.stage.eq_open ^= true;
+                ctx.request_repaint();
+            } else {
+                self.v.settings_tab = settings::SettingsTab::Audio;
+                self.v.unfolded.insert("equalizer");
+                self.extra.open_settings.insert("equalizer".into());
+                self.go(Route::Settings);
+            }
+        }
+        if self.v.expanded && plain(ctx, Key::Char('v')) {
+            if !self.extra.stage_visualizer {
+                self.extra.stage_visualizer = true;
+            } else {
+                self.extra.stage_visualizer_style = self.extra.stage_visualizer_style.next();
+            }
+            self.save();
+            ctx.toast(
+                Some(Icon::Sliders),
+                format!("{} · {}", tr("Visualizer"), tr(self.extra.stage_visualizer_style.label())),
+            );
+            ctx.request_repaint();
+        }
+        if plain(ctx, Key::Char('[')) {
+            self.nudge_pitch(ctx, -1.);
+        }
+        if plain(ctx, Key::Char(']')) {
+            self.nudge_pitch(ctx, 1.);
+        }
+        if plain(ctx, Key::Char('\\')) {
+            self.reset_pitch(ctx);
+        }
         ctx.input.keys.retain(|(key, m)| !self.extensions.key(*key, *m));
     }
     pub fn set_zoom(&mut self, ctx: &mut Context, percent: u16) {

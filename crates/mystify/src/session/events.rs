@@ -126,6 +126,7 @@ impl Desk {
             Event::UpnpError(id, msg) => self.upnp_error(ctx, &id, msg),
             Event::UpnpStopped(id) => self.upnp_stopped(ctx, &id),
             Event::PictureShared(result) => self.picture_shared(ctx, result),
+            Event::HistoryExported(result) => self.history_exported(ctx, result),
             Event::DownloadProgress(uri, title, done, total) => self.download_progress(ctx, &uri, &title, done, total),
             Event::DownloadDone(uri, outcome) => self.download_done(ctx, &uri, outcome),
             Event::ExportProgress(id, title, done, total) => self.export_progress(ctx, id, &title, done, total),

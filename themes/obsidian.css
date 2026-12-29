@@ -1,0 +1,27 @@
+/*
+ * @name Obsidian OLED
+ * @author Mystify
+ * @layout spotify
+ * @about Pure pitch-black OLED panels with warm amber-gold accents.
+ */
+
+:root {
+  --bg-top: #000000;
+  --bg-bottom: #000000;
+  --bg-glow: #f5b94228;
+  --panel: #080808;
+  --raised: #141414;
+  --hover: #222222;
+  --popup: #141414;
+  --text: #f8f8f5;
+  --muted: #b5b0a4;
+  --accent: #f5b942;
+
+  --panel-radius: 16px;
+  --card-radius: 12px;
+  --button-radius: 16px;
+  --cover-radius: 10px;
+  --gap: 12px;
+  --row-height: 52px;
+  --cover-size: 172px;
+}
