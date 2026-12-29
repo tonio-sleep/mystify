@@ -116,11 +116,13 @@ Drag single songs or multi-selections onto sidebar playlists, **Liked Songs**, o
 | `E` | Equalizer & Pitch Shifter | `B` / `Shift+B` | Save or jump track bookmark |
 | `[` / `]` / `\` | Lower / raise / reset pitch | `V` | Cycle Full-Screen visualizer style |
 | `Ctrl+Shift+P` | Command Palette (fuzzy launcher) | `Alt+P` | Start / pause Focus timer |
+| `Alt+Z` | Minimal View (calm layout) | | |
 
 ---
 
 ## Added Features
 
+- **Minimal View (Calm, Distraction-Free Layout · `Alt+Z`):** One toggle in **Settings → Appearance** (or `Alt+Z` / Command Palette) transforms Mystify into a quiet, spacious listening view — centering content at a comfortable reading width, auto-hiding the sidebar on hover, trimming extra top-bar buttons, hiding algorithmic recommendation clutter on Home, simplifying track lists and the bottom player bar (no bitrate/BPM micro-badges), softening page tints, and pausing background/Canvas motion — all non-destructively.
 - **Real-Time Pitch & Musical Key Shifter:** Shift audio in real time (`−12` to `+12` semitones) with a dual-tap cubic Hann-windowed granular shifter, interactive 12-key chromatic piano strip with Camelot notation (`1A–12A` / `1B–12B`), **This song** vs **All tracks** scope toggle, and quick keyboard controls (`[`, `]`, `\`).
 - **Procedural Ambient Soundscape Mixer & Headphone Crossfeed:** Synthesize stereo **Rain**, **Brown Noise**, **Pink Noise**, and **Vinyl Crackle** directly on the audio thread underneath your music, toggle BS2B-style **Headphone Crossfeed**, or apply one-click **Vibe Modes** (*Lo-Fi Rain*, *Slowed + Reverb*, *Nightcore*, *Deep Focus*, *Clean*).
 - **Studio Spatial Audio & 5 New DSP Effects:** Smooth Left/Right **Stereo Balance**, **Stereo Width** (`0%` Mono to `200%` Extra Wide with one-click **Mono** downmix), 6 additional EQ presets (`Audiophile Warm`, `EDM Club`, `Lo-Fi Chill`, `Nightcore`, `Podcast Clarity`, `Studio Monitor`), and 5 new real-time effects: **Night Mode**, **Vinyl Warmth**, **Concert Hall**, **8D Audio**, and **Vocal Cut (Karaoke)**.

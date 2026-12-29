@@ -66,11 +66,51 @@ pub fn section_group(title: &str) -> Option<&'static HomeGroup> {
     HOME_GROUPS.iter().find(|g| g.key == key)
 }
 
+/// Recommendation categories automatically hidden while Minimal View is active.
+const MINIMAL_HIDDEN_GROUPS: &[&str] = &[
+    "for-fans-of",
+    "more-like",
+    "because-you-listen",
+    "similar-to",
+    "fans-also-like",
+    "popular-with-listeners",
+    "recommended",
+];
+
+/// Maximum number of Home sections shown in Minimal View (Quick access + up to 3 shelves).
+pub const MINIMAL_HOME_MAX_SECTIONS: usize = 4;
+
 impl Extras {
+    /// Whether the left sidebar should auto-hide (explicit setting or Minimal View).
+    pub fn effective_auto_hide_sidebar(&self) -> bool {
+        self.auto_hide_sidebar || self.minimal_view
+    }
+
+    /// Whether looping Canvas videos should play (suppressed in Minimal View for stillness).
+    pub fn effective_canvas(&self) -> bool {
+        self.canvas && !self.minimal_view
+    }
+
     /// The sections to show. `true` marks the grid of shortcuts.
     pub fn home_sections<'a>(&self, h: &'a HomeData) -> Vec<(&'a HomeSection, bool)> {
         let mut all = arrange(&h.sections, &self.home_order);
         all.retain(|(s, _)| !self.home_hides_section(s));
+        if self.minimal_view {
+            let calm: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|(s, grid)| {
+                    *grid
+                        || section_group(&s.title)
+                            .is_none_or(|g| !MINIMAL_HIDDEN_GROUPS.contains(&g.key))
+                })
+                .take(MINIMAL_HOME_MAX_SECTIONS)
+                .collect();
+            if !calm.is_empty() {
+                return calm;
+            }
+            all.truncate(MINIMAL_HOME_MAX_SECTIONS);
+        }
         all
     }
     fn home_hides(&self, key: &str) -> bool {
@@ -300,5 +340,45 @@ mod tests {
         assert_eq!(names(&saved, &h), ["grid", "Recently played", "Made For Angel"]);
         assert_eq!(saved.track_columns, e.track_columns);
         assert_eq!(saved.track_columns.visible_count(), 2);
+    }
+
+    #[test]
+    fn minimal_view_calms_home_non_destructively() {
+        let h = home(&[
+            "grid",
+            "Recently played",
+            "For fans of Oscar",
+            "More like Chase Atlantic",
+            "Made For Angel",
+            "Because you listen to Radiohead",
+            "Jump back in",
+            "Popular with listeners of Deftones",
+            "Throwback classics",
+        ]);
+        let mut e = Extras::default();
+        e.canvas = true;
+        assert!(!e.minimal_view);
+        assert!(!e.effective_auto_hide_sidebar());
+        assert!(e.effective_canvas());
+        assert_eq!(names(&e, &h).len(), 9);
+
+        // Enabling Minimal View strips noisy recommendation shelves, caps to 4 calm shelves,
+        // auto-hides the sidebar, and pauses Canvas videos without mutating saved user prefs.
+        e.minimal_view = true;
+        assert!(e.effective_auto_hide_sidebar());
+        assert!(!e.auto_hide_sidebar);
+        assert!(!e.effective_canvas());
+        assert!(e.canvas);
+        let calm = names(&e, &h);
+        assert_eq!(calm, ["grid", "Recently played", "Made For Angel", "Jump back in"]);
+        assert_eq!(calm.len(), MINIMAL_HOME_MAX_SECTIONS);
+        assert!(e.home_hidden.is_empty());
+        assert!(e.home_hidden_groups.is_empty());
+
+        // Turning Minimal View back off restores every original section and setting untouched.
+        e.minimal_view = false;
+        assert_eq!(names(&e, &h).len(), 9);
+        assert!(!e.effective_auto_hide_sidebar());
+        assert!(e.effective_canvas());
     }
 }

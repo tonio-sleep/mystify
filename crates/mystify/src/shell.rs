@@ -236,6 +236,10 @@ impl Desk {
             self.toggle_focus_timer(ctx);
             return;
         }
+        if !editing && alt(ctx, Key::Char('z')) {
+            self.toggle_minimal_view(ctx);
+            return;
+        }
         if !editing && (ctx.input.take_back() || alt(ctx, Key::Left)) {
             ctx.close_popups();
             self.history_back();
@@ -452,7 +456,8 @@ impl Desk {
                 Some(Page::User(p)) if !p.image.sources.is_empty() => Some(&p.image),
                 _ => None,
             });
-        let moving = if css::spotify() { css::active().parts.get(css::Part::Backdrop) == 2 } else { self.extra.moving_background };
+        let moving = !self.extra.minimal_view
+            && if css::spotify() { css::active().parts.get(css::Part::Backdrop) == 2 } else { self.extra.moving_background };
         let motion = if !moving {
             WallpaperMotion::Off
         } else if self.audio.is_playing() {
@@ -619,7 +624,7 @@ impl Desk {
         let whole_h = if whole < playback::COMPACT_BAR { 104. } else { 76. };
         let h = s.bottom() - top - gap - (whole_h + gap) * wide * (1. - expand);
         let w = lerp(self.library_width(room), RAIL, fold);
-        let auto_hide = self.extra.auto_hide_sidebar && !(self.v.fullscreen && self.v.expanded);
+        let auto_hide = self.extra.effective_auto_hide_sidebar() && !(self.v.fullscreen && self.v.expanded);
         let hover_t = if auto_hide {
             self.update_hover_sidebar(ctx, top, top + h, gap + w)
         } else {
@@ -870,7 +875,27 @@ impl Desk {
     /// opens a folded one.
     /// Whether the theme puts the library on the right. One that hides itself comes from the left edge.
     pub fn library_on_right(&self) -> bool {
-        css::spotify() && css::active().parts.get(css::Part::Library) == 1 && !self.extra.auto_hide_sidebar
+        css::spotify() && css::active().parts.get(css::Part::Library) == 1 && !self.extra.effective_auto_hide_sidebar()
+    }
+
+    /// Toggles Minimal View (calm, distraction-free layout) without altering underlying user preferences.
+    pub fn toggle_minimal_view(&mut self, ctx: &mut Context) {
+        self.extra.minimal_view ^= true;
+        self.v.sidebar_hover_open = false;
+        self.v.sidebar_leave_at = None;
+        if self.extra.minimal_view && self.v.pane == Pane::Friends {
+            self.v.pane = Pane::None;
+        }
+        self.save();
+        ctx.toast(
+            Some(Icon::Eye),
+            if self.extra.minimal_view {
+                tr("Minimal View on · Alt+Z to exit")
+            } else {
+                tr("Minimal View off")
+            },
+        );
+        ctx.request_repaint();
     }
     fn pull_library(&mut self, ctx: &mut Context, room: f32) -> Response {
         let id = Id::new("library-edge");

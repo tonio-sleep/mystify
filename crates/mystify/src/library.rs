@@ -1454,18 +1454,21 @@ impl Desk {
             && self.playlist_sort_for(list.uri, liked_page).key == PlaylistSort::Custom
             && self.list_query().is_none();
         let text_x = if list.art { 46. + h } else { 46. };
+        let minimal = self.extra.minimal_view;
         let cols = compute_track_columns(
             w,
             text_x,
             mix,
-            has_album,
-            has_added,
-            has_plays,
+            has_album && !minimal,
+            has_added && !minimal,
+            has_plays && !minimal,
             self.extra.track_columns,
         );
         // Keep the header visible on playlists/albums/likes even when all optional columns are hidden,
         // so the user can always right-click or click the columns icon to bring them back.
-        let names = if flat {
+        let names = if minimal {
+            false
+        } else if flat {
             !list.uri.starts_with("spotify:artist:")
         } else {
             !list.uri.starts_with("spotify:artist:")

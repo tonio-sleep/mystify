@@ -3,7 +3,7 @@ use super::*;
 use std::cell::Cell;
 use menus::Menu;
 
-const SHORTCUTS: [(&str, &str); 26] = [
+const SHORTCUTS: [(&str, &str); 27] = [
     ("Space", "Play or pause"),
     ("Ctrl ← →", "Previous or next"),
     ("Shift ← →", "5 seconds back or ahead"),
@@ -18,6 +18,7 @@ const SHORTCUTS: [(&str, &str); 26] = [
     ("Ctrl Z", "Undo removal or playback change"),
     ("Alt ← →", "Back or forward"),
     ("Alt P", "Start or pause Focus timer"),
+    ("Alt Z", "Minimal View (calm layout)"),
     ("L", "Lyrics"),
     ("Q", "Queue"),
     ("E", "Equalizer & Pitch Shifter"),
@@ -694,6 +695,17 @@ impl Desk {
                 }
                 this.background_settings(ui);
                 ui.space(4.);
+                if this.setting_switch(
+                    ui,
+                    tr("Minimal View (calm, distraction-free layout)"),
+                    this.extra.minimal_view,
+                ) {
+                    this.toggle_minimal_view(ui.ctx);
+                }
+                setting_hint(
+                    ui,
+                    tr("Centers pages at a comfortable width, auto-hides the sidebar, trims extra top-bar and player clutter, hides recommendation shelves on Home, and pauses background/Canvas motion. Toggle anytime with Alt+Z."),
+                );
                 this.zoom_level(ui);
                 // The bar of the other version always reaches over the whole window.
                 if !css::spotify() && this.setting_switch(ui, tr("Player bar across the whole window"), this.extra.wide_bar) {
@@ -1309,5 +1321,14 @@ mod tests {
         assert_eq!(cache_limit_index(64), 0);
         assert_eq!(cache_limit_index(4096), 5);
         assert_eq!(cache_limit_index(16384), 6);
+    }
+
+    #[test]
+    fn minimal_view_defaults_off_and_persists() {
+        let mut extra: Extras = serde_json::from_str("{}").unwrap();
+        assert!(!extra.minimal_view);
+        extra.minimal_view = true;
+        let saved = serde_json::to_vec(&extra).unwrap();
+        assert!(serde_json::from_slice::<Extras>(&saved).unwrap().minimal_view);
     }
 }

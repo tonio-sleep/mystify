@@ -2126,7 +2126,7 @@ impl Desk {
         // depend on the first request completing. Failures are retried instead of cached as
         // "unavailable", which used to last until the next track change.
         if can_canvas
-            && self.extra.canvas
+            && self.extra.effective_canvas()
             && self.movie.available.is_none()
             && self.movie.meta_task.is_none()
             && self.movie.meta_due(ctx.time)
@@ -2138,9 +2138,9 @@ impl Desk {
             && (self.v.stage.mode == 0
                 || self.audio.now_playing.as_ref().is_none_or(|t| !self.stage_lyrics_ready_or_loading(t)));
         let visible = panel && (self.v.pane == Pane::Details || stage_without_lyrics);
-        if !visible || !self.extra.canvas {
+        if !visible || !self.extra.effective_canvas() {
             // Let the closing animation finish and avoid decoding again on a quick reopen.
-            if !self.extra.canvas || ctx.time - self.movie.last_visible > 1. {
+            if !self.extra.effective_canvas() || ctx.time - self.movie.last_visible > 1. {
                 self.movie.release_video(ctx);
             }
             return;

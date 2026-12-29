@@ -1018,6 +1018,9 @@ pub struct Extras {
     /// Auto-hide the left library sidebar and reveal it as an overlay when hovering the left edge.
     #[serde(default)]
     pub auto_hide_sidebar: bool,
+    /// Minimal View: calm, spacious, distraction-free layout with less chrome and calmer Home.
+    #[serde(default)]
+    pub minimal_view: bool,
     pub library_view: LibraryView,
     pub library_sort: LibrarySort,
     /// Width the listener gave the library. 0 is the usual one.

@@ -700,11 +700,19 @@ impl Desk {
             text(ui, low, tr("Press play for Liked Songs"), size * 0.87, Weight::Regular, MUTED);
             return;
         };
-        let format_line = (t.narration.is_none()
+        let format_line = (!self.extra.minimal_view
+            && t.narration.is_none()
             && self.audio.now_playing.as_ref().is_some_and(|n| n.uri == t.uri))
         .then(|| player_quality_line(self.audio.stream_format, &self.audio.format_label))
         .flatten();
-        let album = t.album.as_ref().map(|a| a.name.as_str()).filter(|a| !a.is_empty() && css::active().parts.get(css::Part::PlayerAlbum) == 1);
+        let album = (!self.extra.minimal_view)
+            .then(|| {
+                t.album
+                    .as_ref()
+                    .map(|a| a.name.as_str())
+                    .filter(|a| !a.is_empty() && css::active().parts.get(css::Part::PlayerAlbum) == 1)
+            })
+            .flatten();
         let format_line = match (album, format_line) {
             (Some(album), Some(quality)) => Some(format!("{album} · {quality}")),
             (Some(album), None) => Some(album.to_owned()),
@@ -722,7 +730,7 @@ impl Desk {
         const GAP: f32 = 8.;
         const HEART: f32 = 34.;
         let outer = a;
-        let block = if with_tempo { tempo.and_then(|t| TempoBlock::new(ui, t)) } else { None };
+        let block = if with_tempo && !self.extra.minimal_view { tempo.and_then(|t| TempoBlock::new(ui, t)) } else { None };
         let show_tempo = block.as_ref().filter(|b| tempo_fits(a.width(), b.width));
         let natural = |ui: &mut Ui, t: &Track| {
             let title = ui.ctx.measure(name(t), size, Weight::Semibold).x;
@@ -966,7 +974,8 @@ impl Desk {
     pub fn bar_center(&mut self, ui: &mut Ui, a: Rect, y: f32, cap: f32) -> (f32, f32) {
         let w = a.width();
         let volume = (108. + (w - COMPACT_BAR) * 0.22).clamp(108., 162.);
-        let x = w - 152. - volume;
+        let right_pad = if self.extra.minimal_view { 118. } else { 152. };
+        let x = w - right_pad - volume;
         self.volume(ui, sub(a, x, y, volume, 34.));
         self.bar_buttons(ui, a, y);
         let width = (w * 0.4).min(cap).min(x - 246.).max(212.);
@@ -1040,6 +1049,18 @@ impl Desk {
     }
 
     fn bar_buttons(&mut self, ui: &mut Ui, a: Rect, y: f32) {
+        if self.extra.minimal_view {
+            let x = a.width() - 112.;
+            for (slot, tool) in [BarTool::Lyrics, BarTool::Queue].into_iter().enumerate() {
+                let b = sub(a, x + slot as f32 * 34., y, 34., 34.);
+                let (glyph, label) = self.tool_label(tool);
+                if icon(ui, ("bar-tool-min", slot), b, glyph, tr(label), self.tool_active(tool)) {
+                    self.run_tool(ui.ctx, tool);
+                }
+            }
+            self.more_button(ui, sub(a, x + 68., y, 34., 34.));
+            return;
+        }
         let x = a.width() - 146.;
         for (slot, tool) in self.extra.bar_tools.0.into_iter().enumerate() {
             let b = sub(a, x + slot as f32 * 34., y, 34., 34.);

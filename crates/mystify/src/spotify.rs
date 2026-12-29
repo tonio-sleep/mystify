@@ -109,7 +109,7 @@ impl Desk {
         let h = bottom - top;
         let shelf_w = lerp(self.library_width(room), RAIL, fold);
         let full_page = mix_editor && mix_full >= 0.999;
-        let auto_hide = self.extra.auto_hide_sidebar && !full_page && expand < 0.999;
+        let auto_hide = self.extra.effective_auto_hide_sidebar() && !full_page && expand < 0.999;
         let hover_t = if auto_hide {
             self.update_hover_sidebar(ctx, top, bottom, gap + shelf_w)
         } else {
@@ -377,7 +377,9 @@ impl Desk {
         let mut channel = |n: u8, v: f32| ctx.animate(Id::new(("page-tint", n)), v, Tuning::SMOOTH);
         let tint = Color::rgb(channel(0, tint.r), channel(1, tint.g), channel(2, tint.b));
         // Dark text needs a pale one.
-        let kept = css::active().page_tint.unwrap_or(1.) * if css::light() { 0.4 } else { 1. };
+        let kept = css::active().page_tint.unwrap_or(1.)
+            * if css::light() { 0.4 } else { 1. }
+            * if self.extra.minimal_view { 0.35 } else { 1. };
         let tint = panel_color().lerp(tint, kept);
         let scrolled = self.v.page_scroll;
         let panel_alpha = shown * if self.has_background() { 0.68 } else { 1. };
@@ -447,6 +449,21 @@ impl Desk {
             let right_of_search = x + 56. + field;
             let mut x = w - 44.;
             self.me(ui, sub(a, x, 16., 32., 32.));
+            if self.extra.minimal_view {
+                x -= 40.;
+                if icon(
+                    ui,
+                    "exit-minimal-view",
+                    sub(a, x, 14., 36., 36.),
+                    Icon::Eye,
+                    tr("Exit Minimal View (Alt+Z)"),
+                    true,
+                ) {
+                    self.toggle_minimal_view(ui.ctx);
+                }
+                self.dj_button(rect(-99., -99., 32., 32.));
+                return;
+            }
             x -= 40.;
             if icon(
                 ui,
@@ -612,15 +629,21 @@ impl Desk {
             self.song_menu(ui.ctx)
         }
         let song = self.audio.now_playing.clone();
-        let tempo = song.as_ref().filter(|t| t.narration.is_none() && t.uri.starts_with("spotify:track:")).and_then(|t| {
-            if let Some(tempo) = self.tempo(&t.uri).cloned() {
-                return Some(tempo);
-            }
-            let audio = self.audio.clone();
-            let ahead = audio.upcoming.iter().map(|i| i.track.uri.as_str());
-            self.want_tempos(&t.uri, audio.upcoming.len(), ahead.chain([t.uri.as_str()]));
-            None
-        });
+        let tempo = (!self.extra.minimal_view)
+            .then(|| {
+                song.as_ref()
+                    .filter(|t| t.narration.is_none() && t.uri.starts_with("spotify:track:"))
+                    .and_then(|t| {
+                        if let Some(tempo) = self.tempo(&t.uri).cloned() {
+                            return Some(tempo);
+                        }
+                        let audio = self.audio.clone();
+                        let ahead = audio.upcoming.iter().map(|i| i.track.uri.as_str());
+                        self.want_tempos(&t.uri, audio.upcoming.len(), ahead.chain([t.uri.as_str()]));
+                        None
+                    })
+            })
+            .flatten();
         self.track_line_tempo(ui, sub(a, 80., 20., side - 88., 48.), 14., tempo.as_ref());
         self.transport(ui, vec2(a.left() + mid, a.top() + 27.), 0.78);
         if !speaking {

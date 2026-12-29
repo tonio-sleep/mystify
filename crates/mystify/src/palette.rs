@@ -41,6 +41,7 @@ enum PaletteAction {
     CancelSleep,
     ApplyGalleryTheme(String),
     ToggleSkin,
+    ToggleMinimalView,
     ToggleObsExport,
     OpenObsFolder,
     CopyTracklist,
@@ -222,6 +223,7 @@ impl Desk {
             PaletteItem { category: "Visual", title: tr("Toggle Full-Screen Visualizer").into(), shortcut: "", icon: Icon::Sliders, action: PaletteAction::ToggleVisualizer },
             PaletteItem { category: "Visual", title: tr("Cycle Visualizer Style").into(), shortcut: "V", icon: Icon::Sliders, action: PaletteAction::CycleVisualizer },
             PaletteItem { category: "Visual", title: tr("Switch Liquid Glass / Mystify layout").into(), shortcut: "", icon: Icon::Grid, action: PaletteAction::ToggleSkin },
+            PaletteItem { category: "Visual", title: tr("Toggle Minimal View (calm layout)").into(), shortcut: "Alt Z", icon: Icon::Eye, action: PaletteAction::ToggleMinimalView },
             PaletteItem { category: "Export", title: tr("Copy current playlist/album tracklist").into(), shortcut: "", icon: Icon::Copy, action: PaletteAction::CopyTracklist },
             PaletteItem { category: "Export", title: tr("Export current playlist/album as M3U8").into(), shortcut: "", icon: Icon::Download, action: PaletteAction::ExportM3u },
             PaletteItem { category: "Streamer", title: tr("Toggle OBS Now Playing file export").into(), shortcut: "", icon: Icon::Folder, action: PaletteAction::ToggleObsExport },
@@ -325,6 +327,7 @@ impl Desk {
                 };
                 self.leave_gallery(ctx, next);
             }
+            PaletteAction::ToggleMinimalView => self.toggle_minimal_view(ctx),
             PaletteAction::ToggleObsExport => {
                 self.extra.now_playing_export ^= true;
                 self.save();

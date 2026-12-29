@@ -196,6 +196,7 @@ pub fn track_matches_filter(t: &Track, query: &str) -> bool {
 
 impl Desk {
     pub fn page(&mut self, ui: &mut Ui, route: &Route, p: Option<&Page>) {
+        let minimal = self.extra.minimal_view;
         let covers = matches!((route, p), (Route::Home(_) | Route::Extensions(_), _) | (_, Some(Page::Library(_) | Page::Search(..) | Page::Recent(_) | Page::Browse(_) | Page::User(_) | Page::Cards(_))));
         let draw = |ui: &mut Ui| match (route, p) {
             (Route::Settings, _) => self.settings(ui),
@@ -229,6 +230,9 @@ impl Desk {
         };
         if *route == Route::Settings {
             return ui.with_max_width(TEXT, draw);
+        }
+        if minimal {
+            return ui.with_max_width(1040., draw);
         }
         let most = if covers { f32::MAX } else if matches!(p, Some(Page::Episode(_))) { TEXT } else { PAGE };
         // Narrower pages keep the left edge of the others, so titles do not jump.
@@ -1620,7 +1624,9 @@ impl Desk {
             chips.insert(0, (String::new(), tr("All").into()))
         }
         let labels: Vec<_> = chips.iter().map(|c| c.1.as_str()).collect();
-        self.discover_button(ui, &labels);
+        if !self.extra.minimal_view {
+            self.discover_button(ui, &labels);
+        }
         let active = chips.iter().position(|c| c.0 == id).unwrap_or(0);
         if let Some(n) = self.choices(ui, "facets", &labels, active) {
             let target = Route::Home(chips[n].0.clone());
@@ -1634,14 +1640,14 @@ impl Desk {
             self.go(target);
             return;
         }
-        ui.space(16.);
+        ui.space(if self.extra.minimal_view { 22. } else { 16. });
         if id.is_empty() {
             self.releases_seen();
         }
         if id.is_empty() && !self.favorite_artists().is_empty() {
             let favorites = self.favorite_artists().to_vec();
             self.shelf_strip(ui, tr("Favorite artists"), &favorites);
-            ui.space(12.);
+            ui.space(if self.extra.minimal_view { 18. } else { 12. });
         }
         let Some(h) = h else { return self.pending(ui, route) };
         if h.sections.is_empty() {
@@ -1698,6 +1704,7 @@ impl Desk {
     }
     fn home_body(&mut self, ui: &mut Ui, h: &HomeData) {
         let sections = self.extra.home_sections(h);
+        let shown = sections.len();
         let mut first = 0;
         for (n, (s, grid)) in sections.into_iter().enumerate() {
             if !grid {
@@ -1705,7 +1712,7 @@ impl Desk {
                 continue;
             }
             if n > 0 {
-                ui.space(20.);
+                ui.space(if self.extra.minimal_view { 28. } else { 20. });
             }
             let cols = columns(ui);
             let n = s.cards.len();
@@ -1716,6 +1723,23 @@ impl Desk {
                 self.entry(ui, first + i, b, c, self.audio.is_context_active(&c.uri))
             }
             first += n;
+        }
+        if self.extra.minimal_view && h.sections.len() > shown {
+            ui.space(26.);
+            let a = row(ui, 36.);
+            let btn_label = tr("Show full view");
+            let btn_w = (ui.ctx.measure(btn_label, 12.5, Weight::Semibold).x + 28.).clamp(112., 180.);
+            text(
+                ui,
+                sub(a, 0., 0., (a.width() - btn_w - 12.).max(40.), 36.),
+                tr("Minimal View · extra recommendations are hidden (Alt+Z)"),
+                12.5,
+                Weight::Regular,
+                faint_color(),
+            );
+            if chip(ui, "minimal-home-exit", sub(a, a.width() - btn_w, 3., btn_w, 30.), btn_label, 12.5, false) {
+                self.toggle_minimal_view(ui.ctx);
+            }
         }
     }
     /// A Home facet's cards below the fixed line of buttons, moved and faded while switching.
@@ -2332,7 +2356,7 @@ impl Desk {
         if cards.is_empty() {
             return false;
         }
-        ui.space(17.);
+        ui.space(if self.extra.minimal_view { 27. } else { 17. });
         // Up to the glass on both sides, where the scroll area of the page ends.
         let (x, clip) = (ui.next_pos().x, ui.clip);
         let rest = if css::spotify() { 0. } else { 6. };
